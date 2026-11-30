@@ -1069,22 +1069,22 @@ function show_processed_backtrace(io::IO, trace::Vector, num_frames::Int, repeat
 
     #= A frame is preceded by a separator rather than followed by one, so that a run of
     hidden frames can take a frame's place without leaving a separator behind it. =#
-    printed_any = false
+    printed_any = Ref(false)
     function print_separator()
-        if printed_any
+        if printed_any[]
             println(io)
             print_linebreaks && println(io)
         end
-        printed_any = true
+        printed_any[] = true
     end
 
     # the pending run of hidden frames, with the brackets open across it and opening on it
-    run_from = run_to = run_depth = run_starts = 0
+    run = Ref((from = 0, to = 0, depth = 0, starts = 0))
     function flush_hidden()
-        if run_from != 0
+        if run[].from != 0
             print_separator()
-            _print_hidden_frames(io, trace, run_from:run_to, ndigits_max, max_nested_cycles, run_depth, run_starts; prefix)
-            run_from = 0
+            _print_hidden_frames(io, trace, run[].from:run[].to, ndigits_max, max_nested_cycles, run[].depth, run[].starts; prefix)
+            run[] = (; run[]..., from = 0)
         end
     end
 
@@ -1116,10 +1116,10 @@ function show_processed_backtrace(io::IO, trace::Vector, num_frames::Int, repeat
         nactive_cycles = length(current_cycles)
 
         if hidden
-            if run_from == 0
-                run_from, run_depth, run_starts = i, nactive_cycles, ncycle_starts
+            if run[].from == 0
+                run[] = (from = i, to = i, depth = nactive_cycles, starts = ncycle_starts)
             end
-            run_to = i
+            run[] = (; run[]..., to = i)
             # the REPL editor shortcut looks a frame up by its position in the full trace
             if haskey(io, :last_shown_line_infos)
                 push!(io[:last_shown_line_infos], (string(frame.file), frame.line))
