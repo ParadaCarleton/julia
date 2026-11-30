@@ -1395,13 +1395,16 @@ static void jl_resolve_sysimg_location(JL_IMAGE_SEARCH rel, const char* julia_bi
         // the parent of Link's target); keep the spelling only if it is the same directory
         char *unresolved_real = absrealpath(unresolved, 0);
         uv_fs_t req;
-        int exists = uv_fs_stat(NULL, &req, unresolved, NULL) == 0;
+        int alias_exists = uv_fs_stat(NULL, &req, unresolved, NULL) == 0;
+        uv_fs_req_cleanup(&req);
+        int original_exists = uv_fs_stat(NULL, &req, jl_options.tracked_path, NULL) == 0;
         uv_fs_req_cleanup(&req);
         // an empty `@` has no realpath, so its fallback ends in `/`
         size_t tracked_len = strlen(jl_options.tracked_path);
         while (tracked_len > 1 && jl_options.tracked_path[tracked_len - 1] == '/')
             tracked_len--;
-        if (!exists || (strlen(unresolved_real) == tracked_len && strncmp(unresolved_real, jl_options.tracked_path, tracked_len) == 0))
+        // an alias absent from disk is trusted only when the original is absent too
+        if ((!alias_exists && !original_exists) || (strlen(unresolved_real) == tracked_len && strncmp(unresolved_real, jl_options.tracked_path, tracked_len) == 0))
             jl_tracked_path_unresolved = unresolved;
         else
             free(unresolved);
