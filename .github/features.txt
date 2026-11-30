@@ -1,2 +1,7 @@
 # Branches merged into main-1.14, in order: `branch [base]`. The base column is informational;
 # .github/assemble-jj.sh reads only the branch names; stacking lives in history.
+1.14/fix/coverage-symlink
+1.14/feature/abbreviated-traces
+1.14/feature/compile-bytes
+1.14/fix/callsig-bailout
+1.14/fix/short-circuit-narrowing
