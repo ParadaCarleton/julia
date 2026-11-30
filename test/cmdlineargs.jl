@@ -993,7 +993,8 @@ let exename = `$(Base.julia_cmd()) --startup-file=no --color=no`
 
         # a tracked path given through a symlink matches files loaded through it
         if !Sys.iswindows()
-            mktempdir() do parent
+            mktempdir() do tmpdir
+                parent = realpath(tmpdir) # a symlinked TMPDIR would make the fixture spellings differ
                 real = realpath(mkdir(joinpath(parent, "Real")))
                 link = joinpath(parent, "Link")
                 symlink(real, link)
@@ -1031,6 +1032,17 @@ let exename = `$(Base.julia_cmd()) --startup-file=no --color=no`
                 write(joinpath(parent, "outer", "up.jl"), "f(x) = x + 1\nf(1)\n")
                 @test covers("Deep/..", joinpath(parent, "outer", "up.jl"))
                 @test !covers("Deep/..", joinpath(real, "linked.jl"))
+                # the lexical target (`parent/src`) is absent, so the resolved `outer/src` is tracked
+                src_dir = mkpath(joinpath(parent, "outer", "src"))
+                write(joinpath(src_dir, "deep.jl"), "f(x) = x + 1\nf(1)\n")
+                @test !ispath(joinpath(parent, "src"))
+                @test covers("Deep/../src", joinpath(src_dir, "deep.jl"))
+                for option in ("--code-coverage", "--track-allocation")
+                    forwarded = cd(parent) do
+                        readchomp(`$cov_exename $option=@Deep/../src -e 'print(Base.julia_cmd())'`)
+                    end
+                    @test occursin("$option=@$src_dir", forwarded)
+                end
                 # a child started with `julia_cmd` tracks the path as given, symlinks included
                 forwarded = readchomp(`$cov_exename --code-coverage=@$link -e 'print(Base.julia_cmd())'`)
                 @test occursin("--code-coverage=@$link", forwarded)
