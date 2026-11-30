@@ -1,27 +1,22 @@
-name: Assemble main from feature branches
+name: Assemble main-1.14 from feature branches
 on:
-  schedule: [{ cron: "0 6 * * *" }]
   workflow_dispatch:
-  pull_request: { types: [closed], branches: [main] }
-  push: { branches: [1.13/fork/ci] }
 permissions:
   contents: write
 concurrency: assemble-main
 jobs:
   assemble:
-    # A closed pull request assembles only when it was merged.
-    if: github.event_name != 'pull_request' || github.event.pull_request.merged
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-        with: { ref: 1.13/fork/ci, fetch-depth: 0, token: "${{ secrets.REBASE_TOKEN }}" }
+        with: { ref: 1.14/fork/ci, fetch-depth: 0, token: "${{ secrets.REBASE_TOKEN }}" }
       - uses: jdx/mise-action@v2
         with:
           install: false
       # A global install survives the working-copy switches that delete a checked-out .tool-versions.
       - run: mise use -g jj@0.46.0 ripgrep@latest
       - run: echo "$HOME/.local/share/mise/shims" >> "$GITHUB_PATH"
-      - name: Rebase the CI branch and rebuild main
+      - name: Rebase the CI branch and rebuild main-1.14
         run: |
           git config user.name github-actions && git config user.email github-actions@users.noreply.github.com
           jj config set --user user.name github-actions

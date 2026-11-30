@@ -1,7 +1,7 @@
 name: Build and test
 on:
   pull_request:
-  push: { branches: [master, main] }
+  push: { branches: [master, main, main-1.14] }
   workflow_dispatch:
 concurrency:
   group: test-${{ github.ref }}

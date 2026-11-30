@@ -1,7 +1,2 @@
-# Branches merged into main, in order: `branch [base]`. The base column is informational;
+# Branches merged into main-1.14, in order: `branch [base]`. The base column is informational;
 # .github/assemble-jj.sh reads only the branch names; stacking lives in history.
-1.13/fix/coverage-symlink
-1.13/feature/abbreviated-traces
-# its test/errorshow.jl changes sit on top of the abbreviated-traces ones
-1.13/feature/kwargs-by-name 1.13/feature/abbreviated-traces
-1.13/feature/compile-bytes
