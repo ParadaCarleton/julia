@@ -67,6 +67,8 @@ function _type_owners!(out::AbstractVector{Module}, @nospecialize(T))
         for p in T.parameters
             _type_owners!(out, p)
         end
+    elseif T isa Core.TypeEq
+        _type_owners!(out, T.T)
     elseif T isa UnionAll
         _type_owners!(out, T.var)
         _type_owners!(out, T.body)
@@ -110,6 +112,8 @@ function _is_owned(home::Module, @nospecialize(T), exact::Bool=false)
             end
         end
         return false
+    elseif T isa Core.TypeEq
+        return _is_owned(home, T.T, true)
     elseif T isa UnionAll
         return _is_owned(home, T.body, exact)
     elseif T isa Union
