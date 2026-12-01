@@ -1012,6 +1012,7 @@ struct JL_GC_TRACKED_TYPE _jl_module_t {
     int8_t infer;
     uint8_t istopmod;
     int8_t max_methods;
+    _Atomic(int8_t) strict; // reject method definitions this module's package does not own
     // If cleared no binding partition in this module has PARTITION_FLAG_EXPORTED and min_world > jl_require_world.
     _Atomic(int8_t) export_set_changed_since_require_world;
     // Set if this module has any reexport usings (used to bypass fast-path in implicit resolution)
@@ -2335,6 +2336,8 @@ JL_DLLEXPORT void jl_set_module_infer(jl_module_t *self, int value);
 JL_DLLEXPORT int jl_get_module_infer(jl_module_t *m);
 JL_DLLEXPORT void jl_set_module_max_methods(jl_module_t *self, int value);
 JL_DLLEXPORT int jl_get_module_max_methods(jl_module_t *m);
+JL_DLLEXPORT void jl_set_module_strict(jl_module_t *self, int value);
+JL_DLLEXPORT int jl_get_module_strict(jl_module_t *m);
 JL_DLLEXPORT jl_value_t *jl_get_module_usings_backedges(jl_module_t *m);
 JL_DLLEXPORT jl_value_t *jl_get_module_scanned_methods(jl_module_t *m);
 JL_DLLEXPORT jl_value_t *jl_get_module_binding_or_nothing(jl_module_t *m, jl_sym_t *s) JL_CANSAFEPOINT;
