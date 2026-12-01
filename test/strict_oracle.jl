@@ -19,7 +19,7 @@ const LEAVES = (FOREIGN_LEAVES..., Widget, AbstractWidget, Cog, Meter)
 const VALS = (1, :x, Widget(), Cog())
 
 "Concrete types that name only foreign types, so they witness piracy."
-const UNIVERSE = DataType[Any, Number, Int,Float64, Bool, String, Symbol, Nothing,
+const UNIVERSE = Type[Any, Number, Int,Float64, Bool, String, Symbol, Nothing,
     map(L -> Vector{L}, FOREIGN_LEAVES)..., map(L -> Type{L}, FOREIGN_LEAVES)...,
     Vector{Union{}}, Type{Union{}}, Vector{Union{Int,String}},Vector{Vector{Int}}, Tuple{}, Tuple{Int}, Tuple{Int,String},
     Val{1}, Val{:x}]
@@ -131,7 +131,7 @@ Loops replace closures here: a closure over `sig` would recompile for every sign
 """
 function foreign_witness(@nospecialize(sig))
     for n in 0:3
-        slots = Vector{Vector{DataType}}(undef, n)  # ragged: each position keeps its own candidates
+        slots = Vector{Vector{Type}}(undef, n)  # ragged: each position keeps its own candidates
         for i in eachindex(slots)
             slots[i] = slot_candidates(sig, n, i)
         end
