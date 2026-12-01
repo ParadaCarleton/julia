@@ -756,7 +756,7 @@ end
         Core.@latestworld
         @test f(1, kw=2) == (1,2) && f(3) == (3,1)
         test_arg_unspecialized(f, 1)
-        @test only(methods(Core.kwcall, (NamedTuple,typeof(f),Any))).nospecialize == 1 << 2
+        @test which(Core.kwcall, (NamedTuple,typeof(f),Any)).nospecialize == 1 << 2
 
         # Body-level @nospecialize
         @test (f = jl_eval(test_mod, expander(
@@ -769,7 +769,7 @@ end
         Core.@latestworld
         @test f(1, kw=2) == (1,2) && f(3) == (3,1)
         test_arg_unspecialized(f, 1)
-        @test only(methods(Core.kwcall, (NamedTuple,typeof(f),Any))).nospecialize == 1 << 2
+        @test which(Core.kwcall, (NamedTuple,typeof(f),Any)).nospecialize == 1 << 2
 
         # kw nospecialize.  TODO: The body method is local; how do we get it out
         # for testing?

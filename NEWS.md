@@ -382,6 +382,11 @@ See the [Pkg changelog](https://github.com/JuliaLang/Pkg.jl/blob/master/CHANGELO
   session per package ([#63185]).
 * When listing completions for a module-qualified name such as `Base.Iterators.<TAB><TAB>`, public
   names are now shown first, followed by non-public names under an `Internal:` header ([#22969], [#63601]).
+* A stack trace shown at the REPL prompt now hides the frames of Julia's own code — Base,
+  the stdlibs and installed packages — collapsing each run of them to a line naming the
+  modules they came from. The frames a user wrote are kept, as is the frame each run of
+  them called into. `show(err)` still gives the complete trace, and the
+  `JULIA_STACKTRACE_ABBREVIATED` environment variable decides for every trace when set.
 
 #### Sockets
 
