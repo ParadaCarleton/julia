@@ -32,3 +32,11 @@ jobs:
           path: out/julia-gc-old-pages-linux-x86_64.tar.zst
           compression-level: 0
           if-no-files-found: ignore
+  # The checks that Julia's AGENTS.md asks for after a change to a runtime C file.
+  analyze:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+      - run: make -C src install-analysis-deps
+      - run: make -C src analyze-gc-stock analyze-gc-debug -j$(nproc) --output-sync
