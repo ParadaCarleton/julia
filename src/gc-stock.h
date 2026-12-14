@@ -124,6 +124,9 @@ typedef struct _jl_gc_pagemeta_t {
     // finalizer has run, so the next quick sweep must visit the page even
     // though it then holds no young cells.
     uint8_t has_finalized;
+    // Epoch of the owning thread's `page_metadata_old` list when the page joined it, or 0.
+    // The page is on that list iff this equals the list's current epoch (see `gc_sweep_pool`).
+    uint8_t old_list_epoch;
     // Number of old objects in the page
     uint16_t nold;
     // Number of old objects in the page at the end of the previous full sweep
@@ -445,6 +448,18 @@ STATIC_INLINE void set_page_metadata(jl_gc_pagemeta_t *pg) JL_NOTSAFEPOINT
     *(jl_gc_pagemeta_t**)(pg->data) = pg;
 }
 
+// Mark `pg` as holding young cells, so that the next sweep scans it. If `pg` waits on its
+// owner's list of old pages, that list goes back to the walked pages at the next sweep.
+STATIC_INLINE void gc_page_set_young(jl_gc_pagemeta_t *pg) JL_NOTSAFEPOINT
+{
+    pg->has_young = 1;
+    if (pg->old_list_epoch == 0)
+        return;
+    jl_ptls_t owner = gc_all_tls_states[pg->thread_n];
+    if (owner != NULL && owner->gc_tls.page_metadata_old_epoch == pg->old_list_epoch)
+        jl_atomic_store_relaxed(&owner->gc_tls.page_metadata_old_stale, 1);
+}
+
 STATIC_INLINE void push_page_metadata_back(jl_gc_pagemeta_t **ppg, jl_gc_pagemeta_t *elt) JL_NOTSAFEPOINT
 {
     elt->next = *ppg;
@@ -638,7 +653,7 @@ NOINLINE void jl_gc_free_page(jl_gc_pagemeta_t *p) JL_NOTSAFEPOINT;
 
 // Zero-initialize before use. Requires stopped mutators, stable page lists, and
 // the GC's gc_n_threads/gc_all_tls_states snapshot. Includes unadopted partial
-// pages, but not empty pages in the free pools.
+// pages and the old pages that quick sweeps skip, but not empty pages in the free pools.
 typedef struct {
     int stack_idx;
     jl_gc_pagemeta_t *next;
