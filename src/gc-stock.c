@@ -210,6 +210,9 @@ static int64_t perm_scanned_bytes; // old bytes scanned while marking
 static int64_t heap_size_after_last_full_gc = 0;
 static int have_full_gc_baseline = 0; // heap_size_after_last_full_gc is set
 int prev_sweep_full = 1;
+// Experiment only, from JULIA_GC_OLD_PAGES: 1 skips old pages, 0 walks every page (stock).
+// Mutants: 2 ignores every list invalidation, 3 leaves old pages uncounted.
+static int gc_old_pages_mode = 1;
 int current_sweep_full = 0;
 int next_sweep_full = 0;
 int under_pressure = 0;
@@ -1672,13 +1675,13 @@ static void gc_sweep_pool(void) JL_NOTSAFEPOINT
     }
 
     // return the old pages that this sweep must visit
-    int return_all_old_pages = current_sweep_full || prev_sweep_full || gc_page_profile_is_enabled();
+    int return_all_old_pages = gc_old_pages_mode == 0 || current_sweep_full || prev_sweep_full || gc_page_profile_is_enabled();
     for (int t_i = 0; t_i < n_threads; t_i++) {
         jl_ptls_t ptls2 = gc_all_tls_states[t_i];
         if (ptls2 == NULL) {
             continue;
         }
-        if (return_all_old_pages || jl_atomic_load_relaxed(&ptls2->gc_tls.page_metadata_old_stale)) {
+        if (return_all_old_pages || (gc_old_pages_mode != 2 && jl_atomic_load_relaxed(&ptls2->gc_tls.page_metadata_old_stale))) {
             gc_return_old_pages(ptls2);
         }
 #ifndef JL_NDEBUG
@@ -1726,7 +1729,8 @@ static void gc_sweep_pool(void) JL_NOTSAFEPOINT
         for (int t_i = 0; t_i < n_threads; t_i++) {
             jl_ptls_t ptls2 = gc_all_tls_states[t_i];
             if (ptls2 != NULL) {
-                gc_count_old_pages(ptls2);
+                if (gc_old_pages_mode != 3)
+                    gc_count_old_pages(ptls2);
             }
         }
         gc_sweep_wake_all_pages(ptls, new_gc_allocd_scratch);
@@ -4224,6 +4228,9 @@ void jl_concurrent_gc_threadfun(void *arg)
 // System-wide initializations
 void jl_gc_init(void)
 {
+    const char *old_pages_mode = getenv("JULIA_GC_OLD_PAGES");
+    if (old_pages_mode != NULL)
+        gc_old_pages_mode = atoi(old_pages_mode);
     JL_MUTEX_INIT(&heapsnapshot_lock, "heapsnapshot_lock");
     JL_MUTEX_INIT(&finalizers_lock, "finalizers_lock");
     JL_MUTEX_INIT(&image_remset_lock, "image_remset_lock");
