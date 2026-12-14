@@ -258,6 +258,51 @@ end
 @noinline weakrefs_hold(wrs, vals) = all(i -> wrs[i].value === vals[i], eachindex(wrs, vals))
 @noinline weakrefs_cleared(wrs) = all(wr -> wr.value === nothing, wrs)
 
+pool_live_bytes() = ccall(:jl_gc_pool_live_bytes, Int64, ())
+
+# Quick sweeps leave full pages of old cells off their walk (see `gc_sweep_pool`).
+# Such pages must still count as live, and must still be freed by full sweeps.
+function old_pages_live_bytes_test()
+    n = 2^20
+    held = Any[Ref(i) for i in 1:n]
+    # promote the cells, then mark them old: their full pages leave the walk
+    GC.gc(false); GC.gc(false)
+    live = pool_live_bytes()
+    for _ in 1:4
+        GC.gc(false)
+        @test abs(pool_live_bytes() - live) < 2^20
+    end
+    @test all(i -> held[i][] == i, 1:n)
+    held = nothing
+    GC.gc(true); GC.gc(true)
+    @test pool_live_bytes() < live - 8n
+end
+
+# Cells that die on a page of old cells, and only reach `to_finalize`, must still be freed by
+# quick sweeps: marking them flags their page, which then rejoins the walk.
+function old_pages_finalizer_test()
+    n = 2^18
+    cells = Any[Ref(i) for i in 1:2n]
+    GC.gc(false); GC.gc(false)
+    cells[1:2:end] .= nothing
+    # free every other cell, then mark the rest old again
+    GC.gc(true); GC.gc(false)
+    finalized = Threads.Atomic{Int}(0)
+    count_finalized = _ -> Threads.atomic_add!(finalized, 1)
+    # the allocator fills the freed cells first
+    fill = [finalizer(count_finalized, Ref(i)) for i in 1:n]
+    # promote: the pages are full of old cells again
+    GC.gc(false)
+    live = pool_live_bytes()
+    fill = nothing
+    for _ in 1:3
+        GC.gc(false)
+    end
+    @test finalized[] == n
+    @test pool_live_bytes() < live - 8n
+    @test all(i -> cells[i][] == i, 2:2:2n)
+end
+
 function weakref_generations_test()
     vals, wrs = old_weakrefs(100)
     foreach(store_young_weakref!, wrs)
@@ -294,6 +339,11 @@ end
 
 @testset "WeakRef generations" begin
     weakref_generations_test()
+end
+
+@testset "Old pages skipped by quick sweeps" begin
+    old_pages_live_bytes_test()
+    old_pages_finalizer_test()
 end
 
 @testset "GC concurrent sweep reuse stress smoke" begin

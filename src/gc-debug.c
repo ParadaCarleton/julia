@@ -537,7 +537,7 @@ JL_NO_ASAN static void gc_scrub_range(char *low, char *high)
         jl_gc_pagemeta_t *pg = page_metadata(tag);
         // Make sure the sweep rebuild the freelist
         pg->has_marked = 1;
-        pg->has_young = 1;
+        gc_page_set_young(pg);
         memset(tag, 0xff, osize);
         // set mark to GC_MARKED (young and marked)
         tag->bits.gc = GC_MARKED;
