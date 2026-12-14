@@ -124,9 +124,9 @@ typedef struct _jl_gc_pagemeta_t {
     // finalizer has run, so the next quick sweep must visit the page even
     // though it then holds no young cells.
     uint8_t has_finalized;
-    // Epoch of the owning thread's `page_metadata_old` list when the page joined it, or 0.
-    // The page is on that list iff this equals the list's current epoch (see `gc_sweep_pool`).
-    uint8_t old_list_epoch;
+    // Whether the page is on its owner's `page_metadata_old` list (see `gc_sweep_pool`).
+    // Only a sweep or the reset of a recycled page changes it, so mutators may read it on live pages.
+    uint8_t on_old_list;
     // Number of old objects in the page
     uint16_t nold;
     // Number of old objects in the page at the end of the previous full sweep
@@ -448,16 +448,24 @@ STATIC_INLINE void set_page_metadata(jl_gc_pagemeta_t *pg) JL_NOTSAFEPOINT
     *(jl_gc_pagemeta_t**)(pg->data) = pg;
 }
 
-// Mark `pg` as holding young cells, so that the next sweep scans it. If `pg` waits on its
-// owner's list of old pages, that list goes back to the walked pages at the next sweep.
+// Make the next sweep return the old list that holds `pg`, if one does.
+// Call it whenever `pg` comes to need a quick scan.
+STATIC_INLINE void gc_invalidate_old_page_list(jl_gc_pagemeta_t *pg) JL_NOTSAFEPOINT
+{
+    if (!pg->on_old_list)
+        return;
+    // Use the published TLS table on mutator and collector threads.
+    // A parked page's owner was registered before the sweep parked it.
+    jl_ptls_t *all_tls_states = jl_atomic_load_acquire(&jl_all_tls_states);
+    jl_ptls_t owner = all_tls_states[pg->thread_n];
+    assert(owner != NULL);
+    jl_atomic_store_relaxed(&owner->gc_tls.page_metadata_old_stale, 1);
+}
+
 STATIC_INLINE void gc_page_set_young(jl_gc_pagemeta_t *pg) JL_NOTSAFEPOINT
 {
     pg->has_young = 1;
-    if (pg->old_list_epoch == 0)
-        return;
-    jl_ptls_t owner = gc_all_tls_states[pg->thread_n];
-    if (owner != NULL && owner->gc_tls.page_metadata_old_epoch == pg->old_list_epoch)
-        jl_atomic_store_relaxed(&owner->gc_tls.page_metadata_old_stale, 1);
+    gc_invalidate_old_page_list(pg);
 }
 
 STATIC_INLINE void push_page_metadata_back(jl_gc_pagemeta_t **ppg, jl_gc_pagemeta_t *elt) JL_NOTSAFEPOINT
@@ -671,7 +679,7 @@ void gc_final_pause_end(int64_t t0, int64_t tend) JL_NOTSAFEPOINT;
 
 // GC_TIME
 void gc_time_pool_start(void) JL_NOTSAFEPOINT;
-void gc_time_count_page(int freedall, int pg_skpd) JL_NOTSAFEPOINT;
+void gc_time_count_pages(size_t num_freed, size_t num_skipped, size_t num_total) JL_NOTSAFEPOINT;
 void gc_time_pool_end(int sweep_full) JL_NOTSAFEPOINT;
 void gc_time_big_start(void) JL_NOTSAFEPOINT;
 void gc_time_count_big(int old_bits, int bits) JL_NOTSAFEPOINT;
