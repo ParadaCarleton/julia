@@ -730,11 +730,11 @@ void gc_time_pool_start(void)
     pool_sweep_start = jl_hrtime();
 }
 
-void gc_time_count_page(int freedall, int pg_skpd)
+void gc_time_count_pages(size_t num_freed, size_t num_skipped, size_t num_total)
 {
-    freed_pages += freedall;
-    skipped_pages += pg_skpd;
-    total_pages++;
+    freed_pages += num_freed;
+    skipped_pages += num_skipped;
+    total_pages += num_total;
 }
 
 void gc_time_pool_end(int sweep_full)

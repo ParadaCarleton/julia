@@ -170,6 +170,7 @@ end
     run_gctest("gc/objarray.jl")
     run_gctest("gc/chunks.jl")
     run_gctest("gc/copyto.jl")
+    run_gctest("gc/old_pages_stress.jl")
 end
 
 @testset "errno survives allocation" begin
@@ -260,47 +261,67 @@ end
 
 pool_live_bytes() = ccall(:jl_gc_pool_live_bytes, Int64, ())
 
-# Quick sweeps leave full pages of old cells off their walk (see `gc_sweep_pool`).
-# Such pages must still count as live, and must still be freed by full sweeps.
+# Check that quick sweeps count full old pages and full sweeps reclaim them.
 function old_pages_live_bytes_test()
-    n = 2^20
-    held = Any[Ref(i) for i in 1:n]
-    # promote the cells, then mark them old: their full pages leave the walk
-    GC.gc(false); GC.gc(false)
+    num_cells = 2^20
+    held = [Ref(i) for i in 1:num_cells]
+    GC.gc(false)
+    GC.gc(false)
     live = pool_live_bytes()
     for _ in 1:4
         GC.gc(false)
         @test abs(pool_live_bytes() - live) < 2^20
     end
-    @test all(i -> held[i][] == i, 1:n)
+    @test all(i -> held[i][] == i, 1:num_cells)
     held = nothing
     GC.gc(true); GC.gc(true)
-    @test pool_live_bytes() < live - 8n
+    @test pool_live_bytes() < live - sizeof(Int) * num_cells
 end
 
-# Cells that die on a page of old cells, and only reach `to_finalize`, must still be freed by
-# quick sweeps: marking them flags their page, which then rejoins the walk.
+# Check that a quick sweep reclaims finalized cells on full old pages.
 function old_pages_finalizer_test()
-    n = 2^18
-    cells = Any[Ref(i) for i in 1:2n]
-    GC.gc(false); GC.gc(false)
+    num_cells = 2^18
+    cells = Any[Ref(i) for i in 1:2num_cells]
+    GC.gc(false)
+    GC.gc(false)
     cells[1:2:end] .= nothing
-    # free every other cell, then mark the rest old again
-    GC.gc(true); GC.gc(false)
+    GC.gc(true)
+    GC.gc(false)
     finalized = Threads.Atomic{Int}(0)
     count_finalized = _ -> Threads.atomic_add!(finalized, 1)
-    # the allocator fills the freed cells first
-    fill = [finalizer(count_finalized, Ref(i)) for i in 1:n]
-    # promote: the pages are full of old cells again
-    GC.gc(false)
-    live = pool_live_bytes()
-    fill = nothing
+    filled_cells = [finalizer(count_finalized, Ref(i)) for i in 1:num_cells]
+    live = GC.@preserve filled_cells begin
+        GC.gc(false)
+        pool_live_bytes()
+    end
+    finalized_before_release = finalized[]
+    filled_cells = nothing
     for _ in 1:3
         GC.gc(false)
     end
-    @test finalized[] == n
-    @test pool_live_bytes() < live - 8n
-    @test all(i -> cells[i][] == i, 2:2:2n)
+    @test finalized_before_release == 0
+    @test finalized[] == num_cells
+    @test pool_live_bytes() < live - sizeof(Int) * num_cells
+    @test all(i -> cells[i][] == i, 2:2:2num_cells)
+end
+
+# Check utilization of a pool with full old pages and partially free pages.
+function old_pages_fragmentation_test(payload)
+    num_cells = 2048
+    cell_type = typeof(Ref(payload))
+    cells = Union{Nothing, cell_type}[Ref(payload) for _ in 1:num_cells]
+    cells[(num_cells ÷ 2 + 1):2:end] .= nothing
+    GC.@preserve cells begin
+        GC.gc(false)
+        GC.gc(true)
+        utilization = Base.gc_page_utilization_data()
+        largest_pool = findlast(!iszero, utilization)
+        walked_utilization = utilization[largest_pool]
+        GC.gc(false)
+        skipped_utilization = utilization[largest_pool]
+        @test 0.65 < walked_utilization < 0.85
+        @test isapprox(skipped_utilization, walked_utilization; atol=0.03)
+    end
 end
 
 function weakref_generations_test()
@@ -342,8 +363,14 @@ end
 end
 
 @testset "Old pages skipped by quick sweeps" begin
-    old_pages_live_bytes_test()
-    old_pages_finalizer_test()
+    auto_full_enabled = @ccall jl_gc_enable_auto_full_collection(0::Cint)::Cint
+    try
+        old_pages_live_bytes_test()
+        old_pages_finalizer_test()
+        old_pages_fragmentation_test(ntuple(UInt64, Val(250)))
+    finally
+        @ccall jl_gc_enable_auto_full_collection(auto_full_enabled::Cint)::Cint
+    end
 end
 
 @testset "GC concurrent sweep reuse stress smoke" begin
