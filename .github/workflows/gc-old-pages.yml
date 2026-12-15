@@ -1,0 +1,73 @@
+name: Old-page sweep checks
+on:
+  pull_request:
+  workflow_dispatch:
+concurrency:
+  group: gc-old-pages-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    env:
+      # The release targets, so the distribution runs on any x86-64 machine.
+      JULIA_CPU_TARGET: 'generic;sandybridge,-xsaveopt,clone_all;haswell,-rdrnd,base(1);x86-64-v4,-rdrnd,base(1)'
+    steps:
+      - uses: actions/checkout@v4
+      # The job script reads its logs with ripgrep.
+      - run: sudo apt-get install -y ripgrep
+      # Build; mutation check; stress test; differential traces against stock; repro timing; distribution.
+      - run: bash contrib/gc_old_pages_job.sh
+      - if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: gc-old-pages-out
+          path: |
+            out/*.log
+            out/*.tsv
+            out/*.err
+          if-no-files-found: ignore
+      - if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: julia-gc-old-pages-linux-x86_64
+          path: out/julia-gc-old-pages-linux-x86_64.tar.zst
+          compression-level: 0
+          if-no-files-found: ignore
+  # The mutants under an assertion build, where the old-list verifier checks every list that a quick sweep keeps.
+  # The fix must pass every test; each mutant must fail a test or abort.
+  mutants-with-assertions:
+    runs-on: ubuntu-latest
+    timeout-minutes: 300
+    steps:
+      - uses: actions/checkout@v4
+      - run: make -j$(nproc) FORCE_ASSERTIONS=1 > build.log 2>&1 || { tail -60 build.log; exit 1; }
+      - run: |
+          # a mutant that aborts is caught, so keep going after a failing command
+          set +e
+          status=0
+          for mode in 1 2 3 4; do
+              JULIA_GC_OLD_PAGES=$mode ./julia --startup-file=no -t 4 contrib/gc_old_pages_tests.jl > tests-mode-$mode.log 2>&1
+              code=$?
+              results=$(grep '^TEST ' tests-mode-$mode.log | tr '\n' ' ')
+              echo "MUTANT mode $mode exit $code: $results $(grep -m1 -o 'Assertion .* failed' tests-mode-$mode.log)"
+              caught=0
+              { [ $code -ne 0 ] || grep -q '^TEST .* fail' tests-mode-$mode.log; } && caught=1
+              if [ $mode = 1 ] && [ $caught = 1 ]; then echo "FIX fails"; status=1; fi
+              if [ $mode != 1 ] && [ $caught = 0 ]; then echo "MUTANT mode $mode survives"; status=1; fi
+          done
+          exit $status
+      - if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: gc-old-pages-mutants-with-assertions
+          path: tests-mode-*.log
+          if-no-files-found: ignore
+  # The checks that Julia's AGENTS.md asks for after a change to a runtime C file.
+  analyze:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+      - run: make -C src install-analysis-deps
+      - run: make -C src analyze-gc-stock analyze-gc-debug -j$(nproc) --output-sync
