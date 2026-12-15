@@ -1,0 +1,40 @@
+name: Old-page sweep checks
+on:
+  pull_request:
+  workflow_dispatch:
+concurrency:
+  group: gc-old-pages-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    env:
+      # The release targets, so the distribution runs on any x86-64 machine.
+      JULIA_CPU_TARGET: 'generic;sandybridge,-xsaveopt,clone_all;haswell,-rdrnd,base(1);x86-64-v4,-rdrnd,base(1)'
+    steps:
+      - uses: actions/checkout@v4
+      # The job script reads its logs with ripgrep.
+      - run: sudo apt-get install -y ripgrep
+      # Build and publish the distribution first, so timing jobs need not wait for the checks.
+      - run: |
+          mkdir -p out
+          make -j$(nproc) > out/build.log 2>&1 || { tail -60 out/build.log; exit 1; }
+          make -j$(nproc) binary-dist > out/binary-dist.log 2>&1
+          tar --use-compress-program='zstd -T0 -10' -cf out/julia-gc-old-pages-linux-x86_64.tar.zst julia-*/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: julia-gc-old-pages-linux-x86_64
+          path: out/julia-gc-old-pages-linux-x86_64.tar.zst
+          compression-level: 0
+      # Mutation check; stress test; differential traces against stock; repro timing.
+      - run: bash contrib/gc_old_pages_job.sh
+      - if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: gc-old-pages-out
+          path: |
+            out/*.log
+            out/*.tsv
+            out/*.err
+          if-no-files-found: ignore
