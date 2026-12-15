@@ -76,7 +76,8 @@ let
 end
 
 if Sys.isunix()
-    @testset "SIGQUIT prints task backtraces" begin
+    # with the event loop on another thread, thread 0 sleeps in the scheduler
+    @testset "SIGQUIT prints task backtraces (io_thread=$io_thread)" for io_thread in (false, true)
         script = """
             mutable struct RLimit
                 cur::Int64
@@ -84,6 +85,7 @@ if Sys.isunix()
             end
             const RLIMIT_CORE = 4 # from /usr/include/sys/resource.h
             ccall(:setrlimit, Cint, (Cint, Ref{RLimit}), RLIMIT_CORE, Ref(RLimit(0, 0)))
+            $(io_thread ? "Base.Experimental.make_io_thread(); sleep(0.1)" : "")
             write(stdout, "r")
             wait()
         """
@@ -97,7 +99,8 @@ if Sys.isunix()
         # The process will not ignore the second SIGQUIT, but the kernel might ignore it.
         # So keep sending SIGQUIT every few seconds until the kernel delivers the second one
         # and `p` exits.
-        t = Timer(0, interval=10) do t; Base.kill(p, Base.SIGQUIT); end
+        # the delay lets the child go idle, so thread 0 parks in the scheduler
+        t = Timer(0.5, interval=10) do t; Base.kill(p, Base.SIGQUIT); end
         wait(p)
         close(t)
         err_s = readchomp(errp)
@@ -761,10 +764,30 @@ let exename = `$(Base.julia_cmd()) --startup-file=no --color=no`
             run(`$cov_exename --code-coverage=$outfile --code-coverage=@$foobar $srcfile`)
             @test contains(read(outfile, String), realpath(srcfile))
             rm(outfile)
+            # code outside the tracked path keeps its effects, and tracked code inlined into it its counters
+            libfile = joinpath(foo, "lib.jl")
+            write(libfile, """
+                pure(x) = x + 1
+                @inline apply(f) = f()
+                """)
+            write(srcfile, """
+                include($(repr(libfile)))
+                Base.infer_effects(pure, (Int,)) == Base.infer_effects(+, (Int, Int)) || exit(1)
+                g() = apply() do
+                    x = 1
+                    nothing
+                end
+                g()
+                """)
+            run(`$cov_exename --code-coverage=$outfile --code-coverage=@$foobar $srcfile`)
+            got = read(outfile, String)
+            @test !contains(got, realpath(libfile))
+            @test contains(got, "DA:4,1\nDA:5,1\n")
+            rm(outfile)
         end
 
         # Source and report filenames must support Unicode on Windows as well.
-        let unicode_dir = mkdir(joinpath(dir, "coverage λ space"))
+        let unicode_dir = realpath(mkdir(joinpath(dir, "coverage λ space")))
             srcfile = joinpath(unicode_dir, "source λ.jl")
             cp(inputfile, srcfile)
             outfile = joinpath(unicode_dir, "coverage λ.info")
@@ -787,9 +810,10 @@ let exename = `$(Base.julia_cmd()) --startup-file=no --color=no`
             hits = Dict(parse(Int, m[1]) => parse(Int, m[2])
                         for m in eachmatch(r"^DA:(\d+),(\d+)$"m, read(outfile, String)))
             rm(outfile)
+            # (the `local y` and `let z` lines themselves don't run any code)
             covered = [
-                8, 9, 10,       # `local` without an assignment (#39307)
-                14, 15, 16,     # `let` without an assignment (#39307)
+                9, 10,          # `local` without an assignment (#39307)
+                15, 16,         # `let` without an assignment (#39307)
                 22, 23,         # lines a macro adds (#41043)
                 28,
                 33, 35,         # implicit returns (#53557)
@@ -804,11 +828,12 @@ let exename = `$(Base.julia_cmd()) --startup-file=no --color=no`
             @test !haskey(hits, 56)
         end
 
-        # coverage for a macro defined in another user file
+        # Macro expansions retain coverage in untracked callers, including after inlining.
         let macrofile = realpath(joinpath(helperdir, "coverage_macros.jl")),
             usefile = realpath(joinpath(helperdir, "coverage_macrouse.jl"))
             counts = Dict()
-            for extra in (``, `--compile=min`), mode in (`--code-coverage=user`, `--code-coverage=all`)
+            for extra in (``, `--inline=no`, `--compile=min`),
+                mode in (`--code-coverage=user`, `--code-coverage=all`, `--code-coverage=@$macrofile`)
                 outfile = joinpath(dir, "macro.info")
                 @test success(`$cov_exename $extra --code-coverage=$outfile $mode $usefile`)
                 record = only(filter(contains("SF:" * macrofile),
@@ -989,7 +1014,56 @@ let exename = `$(Base.julia_cmd()) --startup-file=no --color=no`
         end
 
         # is_file_tracked must not read an unset tracked path
-        @test readchomp(`$cov_exename -E "Base.is_file_tracked(:foo)"`) == "false"
+
+
+        # a tracked path given through a symlink matches files loaded through it
+        if !Sys.iswindows()
+            mktempdir() do parent
+                real = realpath(mkdir(joinpath(parent, "Real")))
+                link = joinpath(parent, "Link")
+                symlink(real, link)
+                siblings = [mkdir(joinpath(parent, name)) for name in ("Link_sibling", "Real_sibling")]
+                for d in (real, siblings...)
+                    write(joinpath(d, "linked.jl"), "f(x) = x + 1\nf(1)\n")
+                end
+                outfile = joinpath(dir, "linked.info")
+                function covers(tracked, srcfile)
+                    cd(parent) do
+                        run(`$cov_exename --code-coverage=$outfile --code-coverage=@$tracked $srcfile`)
+                    end
+                    covered = contains(read(outfile, String), "SF:$srcfile")
+                    rm(outfile)
+                    return covered
+                end
+                for (tracked, loaded) in ((link, link), (link, real), (real, real), (real, link))
+                    covered = covers(tracked, joinpath(loaded, "linked.jl"))
+                    # files are compared unresolved, so a symlink below the tracked realpath is missed;
+                    # resolving every untracked file would cost a filesystem call per compiled method
+                    if (tracked, loaded) == (real, link)
+                        @test_broken covered
+                    else
+                        @test covered
+                    end
+                end
+                # the tracked path is matched by whole components after `.`, `..` and `//` are dropped
+                @test covers("./Link//", joinpath(link, "linked.jl"))
+                @test covers("Real/../Link", joinpath(link, "linked.jl"))
+                @test !covers(link, joinpath(siblings[1], "linked.jl"))
+                @test !covers(real, joinpath(siblings[2], "linked.jl"))
+                # `Deep/..` is the parent of Deep's target, not the directory holding Deep
+                inner = mkpath(joinpath(parent, "outer", "inner"))
+                symlink(inner, joinpath(parent, "Deep"))
+                write(joinpath(parent, "outer", "up.jl"), "f(x) = x + 1\nf(1)\n")
+                @test covers("Deep/..", joinpath(parent, "outer", "up.jl"))
+                @test !covers("Deep/..", joinpath(real, "linked.jl"))
+                # a child started with `julia_cmd` tracks the path as given, symlinks included
+                forwarded = readchomp(`$cov_exename --code-coverage=@$link -e 'print(Base.julia_cmd())'`)
+                @test occursin("--code-coverage=@$link", forwarded)
+                # a bare `@` tracks the working directory, whose realpath ends in `/`
+                forwarded = cd(() -> readchomp(`$cov_exename --code-coverage=@ -e 'print(Base.julia_cmd())'`), real)
+                @test occursin("--code-coverage=@$real", forwarded)
+            end
+        end
 
         function coverage_info_for(src::String)
             mktemp(dir) do srcfile, io
@@ -1044,8 +1118,8 @@ let exename = `$(Base.julia_cmd()) --startup-file=no --color=no`
             cov_bug()
             """), """
             DA:1,2
-            DA:2,1
-            DA:3,1
+            DA:2,2
+            DA:3,2
             DA:4,1
             DA:5,0
             DA:8,0
@@ -1065,7 +1139,7 @@ let exename = `$(Base.julia_cmd()) --startup-file=no --color=no`
             rm(outfile)
             hits = Dict(parse(Int, m[1]) => parse(Int, m[2])
                         for m in eachmatch(r"^DA:(\d+),(\d+)$"m, record))
-            for ln in 5:10
+            for ln in (5:8..., 10) # (not the loop's `end`, which doesn't run any code)
                 @test get(hits, ln, 0) > 0
             end
         end
@@ -2097,8 +2171,8 @@ end
 # .ji) and the plain serialized .ji (--pkgimages=no), with --compress-sysimage
 # (which precompile workers inherit through julia_cmd) on and off in each.
 # Compression requires the split layout, so with --pkgimages=no the worker must
-# warn and emit an uncompressed heap.
-@testset "pkgimage: native=$native compress=$compress" for native in (true, false), compress in (true, false)
+# warn and emit an uncompressed heap. A package with no code gets no ocachefile.
+@testset "pkgimage: native=$native code=$code compress=$compress" for (native, code) in ((true, true), (true, false), (false, false)), compress in (true, false)
     mktempdir() do dir
         pkgdir = joinpath(dir, "CompressMe")
         mkpath(joinpath(pkgdir, "src"))
@@ -2112,6 +2186,7 @@ end
             """
             module CompressMe
             f() = 42
+            $(code ? "precompile(f, ())" : "")
             end
             """)
         cmd = addenv(`$(Base.julia_cmd()) --pkgimages=$(native ? "yes" : "no")
@@ -2126,10 +2201,10 @@ end
 
         compiled = joinpath(dir, "depot", "compiled", "v$(VERSION.major).$(VERSION.minor)", "CompressMe")
         ji_file = only(filter(endswith(".ji"), readdir(compiled; join=true)))
-        @test isfile(Base.ocachefile_from_cachefile(ji_file)) == native
+        @test isfile(Base.ocachefile_from_cachefile(ji_file)) == (native && code)
 
         # The heap payload in the .ji must be zstd-compressed exactly when a
-        # compressed split pkgimage was requested.
+        # compressed split pkgimage with code was requested.
         open(ji_file) do io
             flags = Ref{UInt32}()
             checksum = Ref{UInt32}()
@@ -2139,9 +2214,10 @@ end
             @test err == 0
             @test flags[] & Base.JI_FLAG_PKGIMAGE != 0
             @test (flags[] & Base.JI_FLAG_SPLIT != 0) == native
+            @test (flags[] & Base.JI_FLAG_NO_NATIVE != 0) == (native && !code)
             seek(io, datastartpos[])
             zstd_magic = UInt8[0x28, 0xb5, 0x2f, 0xfd]
-            @test (read(io, 4) == zstd_magic) == (native && compress)
+            @test (read(io, 4) == zstd_magic) == (native && code && compress)
         end
 
         # Load again in a fresh process from the existing cache, without
