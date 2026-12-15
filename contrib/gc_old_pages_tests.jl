@@ -3,6 +3,10 @@
 using Test
 code = Meta.parseall(read(joinpath(@__DIR__, "..", "test", "gc.jl"), String))
 function wanted(ex)
+    # look through macros such as `@noinline`
+    while ex isa Expr && ex.head === :macrocall
+        ex = ex.args[end]
+    end
     ex isa Expr && ex.head in (:function, :(=)) && ex.args[1] isa Expr || return false
     name = string(ex.args[1].args[1])
     return startswith(name, "old_pages_") || name == "pool_live_bytes"
