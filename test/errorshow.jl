@@ -203,7 +203,7 @@ for f in [getindex, setindex!]
     @test String(take!(buf)) == ""
 end
 
-PR16155line = @__LINE__() + 2
+PR16155line = @__LINE__() + 1
 mutable struct PR16155
     a::Int64
     b
@@ -333,7 +333,7 @@ macro except_stackframe(expr, err_type)
            @testset let expr=$(repr(expr))
                $(Expr(:macrocall, Symbol("@test"), source_info, :(typeof(err) === $(esc(err_type)))))
            end
-           sprint(show, st[1])
+           replace(sprint(show, st[1]), r"(:\d+):\d+$" => s"\1")
        end
     end
 end
@@ -882,10 +882,13 @@ end
 backtrace()
 
 # issue #28442
-@testset "Long stacktrace printing" begin
+bt28442 = let
     f28442(c) = g28442(c + 1)
     g28442(c) = c > 10000 ? (return backtrace()) : f28442(c+1)
-    bt = f28442(1)
+    f28442(1)
+end
+@testset "Long stacktrace printing" begin
+    bt = bt28442
     io = IOBuffer()
     Base.show_backtrace(io, bt)
     output = split(String(take!(io)), '\n')
@@ -896,29 +899,18 @@ backtrace()
     @test lstrip(output[5])[1] == '├'
     @test lstrip(lstrip(output[5])[4:end])[1:3] == "[2]"
     @test occursin("f28442", output[5])
-    is_windows_32_bit = Sys.iswindows() && (Sys.WORD_SIZE == 32)
-    if is_windows_32_bit
-        # These tests are currently broken (intermittently/non-determistically) on 32-bit Windows.
-        # https://github.com/JuliaLang/julia/issues/55900
-        # Instead of skipping them entirely, we skip one, and we loosen the other.
-
-        # Broken test: @test occursin("repeated 5001 times", output[7])
-        @test occursin("repeated ", output[7])
-        @test occursin(" times", output[7])
-
-        # Broken test: @test lstrip(output[8])[1:7] == "[10003]"
-        @test_broken false
-    else
-        @test occursin("repeated 5001 times", output[7])
-        @test lstrip(output[8])[1:7] == "[10003]"
-    end
+    @test occursin("repeated 5001 times", output[7])
+    @test lstrip(output[8])[1:7] == "[10003]"
 end
 
-@testset "Long stacktrace printing - nested repeated single frame" begin
+bt28442a = let
     f28442a(n) = n ≤ 0 ? (return backtrace()) : g28442a(n - 1)
     g28442a(n) = 80 > n > 20 ? h28442a(n - 1) : f28442a(n - 1)
     h28442a(n) = n % 10 == 0 ? g28442a(n - 1) : h28442a(n - 1)
-    bt = f28442a(100)
+    f28442a(100)
+end
+@testset "Long stacktrace printing - nested repeated single frame" begin
+    bt = bt28442a
     io = IOBuffer()
     Base.show_backtrace(io, bt)
     output = split(String(take!(io)), '\n')
@@ -942,27 +934,25 @@ end
 
     @test occursin("f28442a", output[19])
 
-    is_windows_32_bit = Sys.iswindows() && (Sys.WORD_SIZE == 32)
-    if is_windows_32_bit
-        # Assuming tests are broken on 32-bit Windows as above, no need to repeat loose tests here.
-    else
-        @test occursin("repeated 10 times", output[7])
-        @test lstrip(lstrip(output[8])[7:end])[1:4] == "[21]"
-        @test occursin("repeated 9 times", output[10])
-        @test lstrip(lstrip(output[11])[4:end])[1:4] == "[30]"
-        @test occursin("repeated 6 times", output[13])
-        @test lstrip(lstrip(output[14])[4:end])[1:4] == "[81]"
-        @test lstrip(lstrip(output[16])[4:end])[1:4] == "[82]"
-        @test lstrip(output[19])[1:5] == "[101]"
-        @test lstrip(output[21])[1:5] == "[102]"
-    end
+    @test occursin("repeated 10 times", output[7])
+    @test lstrip(lstrip(output[8])[7:end])[1:4] == "[21]"
+    @test occursin("repeated 9 times", output[10])
+    @test lstrip(lstrip(output[11])[4:end])[1:4] == "[30]"
+    @test occursin("repeated 6 times", output[13])
+    @test lstrip(lstrip(output[14])[4:end])[1:4] == "[81]"
+    @test lstrip(lstrip(output[16])[4:end])[1:4] == "[82]"
+    @test lstrip(output[19])[1:5] == "[101]"
+    @test lstrip(output[21])[1:5] == "[102]"
 end
 
-@testset "Long stacktrace printing - nested cycles" begin
+bt28442b = let
     f28442b(n) = n ≤ 0 ? (return backtrace()) : g28442b(n - 1)
     g28442b(n) = 80 > n > 60 || 40 > n > 20 ? h28442b(n - 1) : f28442b(n - 1)
     h28442b(n) = g28442b(n - 1)
-    bt = f28442b(100)
+    f28442b(100)
+end
+@testset "Long stacktrace printing - nested cycles" begin
+    bt = bt28442b
     io = IOBuffer()
     Base.show_backtrace(io, bt)
     output = split(String(take!(io)), '\n')
@@ -974,42 +964,40 @@ end
     @test lstrip(lstrip(output[5])[7:end])[1:3] == "[2]"
     @test occursin("g28442b", output[5])
 
-    is_windows_32_bit = Sys.iswindows() && (Sys.WORD_SIZE == 32)
-    if is_windows_32_bit
-        # Assuming tests are broken on 32-bit Windows as above, no need to repeat loose tests here.
-    else
-        @test occursin("repeated 10 times", output[7])
+    @test occursin("repeated 10 times", output[7])
 
-        @test startswith(lstrip(output[8]), "├┌ ")
-        @test occursin("h28442b", output[8])
-        @test lstrip(lstrip(output[8])[7:end])[1:4] == "[21]"
-        @test startswith(lstrip(output[10]), "├├ ")
-        @test occursin("g28442b", output[10])
-        @test lstrip(lstrip(output[10])[7:end])[1:4] == "[22]"
-        @test occursin("repeated 10 times", output[12])
+    @test startswith(lstrip(output[8]), "├┌ ")
+    @test occursin("h28442b", output[8])
+    @test lstrip(lstrip(output[8])[7:end])[1:4] == "[21]"
+    @test startswith(lstrip(output[10]), "├├ ")
+    @test occursin("g28442b", output[10])
+    @test lstrip(lstrip(output[10])[7:end])[1:4] == "[22]"
+    @test occursin("repeated 10 times", output[12])
 
-        # The outer cycle closes here, having stood for two turns of the two above
-        @test occursin("repeated 2 times", output[13])
+    # The outer cycle closes here, having stood for two turns of the two above
+    @test occursin("repeated 2 times", output[13])
 
-        @test startswith(lstrip(output[14]), "┌ ")
-        @test occursin("f28442b", output[14])
-        @test lstrip(lstrip(output[14])[4:end])[1:4] == "[81]"
-        @test startswith(lstrip(output[16]), "├ ")
-        @test occursin("g28442b", output[16])
-        @test lstrip(lstrip(output[16])[4:end])[1:4] == "[82]"
-        @test occursin("repeated 10 times", output[18])
+    @test startswith(lstrip(output[14]), "┌ ")
+    @test occursin("f28442b", output[14])
+    @test lstrip(lstrip(output[14])[4:end])[1:4] == "[81]"
+    @test startswith(lstrip(output[16]), "├ ")
+    @test occursin("g28442b", output[16])
+    @test lstrip(lstrip(output[16])[4:end])[1:4] == "[82]"
+    @test occursin("repeated 10 times", output[18])
 
-        @test occursin("f28442b", output[19])
-        @test lstrip(output[19])[1:5] == "[101]"
-        @test lstrip(output[21])[1:5] == "[102]"
-    end
+    @test occursin("f28442b", output[19])
+    @test lstrip(output[19])[1:5] == "[101]"
+    @test lstrip(output[21])[1:5] == "[102]"
 end
 
-@testset "Long stacktrace printing - cycle longer than two frames" begin
+bt59999 = let
     f59999(c) = g59999(c + 1)
     g59999(c) = h59999(c + 1)
     h59999(c) = c > 10000 ? (return backtrace()) : f59999(c + 1)
-    bt = f59999(1)
+    f59999(1)
+end
+@testset "Long stacktrace printing - cycle longer than two frames" begin
+    bt = bt59999
     io = IOBuffer()
     Base.show_backtrace(io, bt)
     output = split(String(take!(io)), '\n')
@@ -1062,7 +1050,8 @@ end
     output0 = split(String(take!(io)), '\n')
     function getline(output)
         idx = findfirst(str->occursin("getbt", str), output)
-        return parse(Int, match(r":(\d*)$", output[idx+1]).captures[1])
+        # (the location may end in a column: `file:line:col`)
+        return parse(Int, match(r":(\d+)(?::\d+)?$", output[idx+1]).captures[1])
     end
     @test getline(outputc) == getline(output0) + 2
 end
@@ -1863,4 +1852,237 @@ end
     @test !occursin("Hint:", sprint(showerror, try typeassert(Int64, UnionAll) catch e; e end))
     @test_throws ErrorException("too many parameters for type `Array`: expected 2, got 4") Array{1,2,3,4}
     @test_throws ErrorException("too many parameters for type `BitArray`: expected 1, got 2") BitArray{1,2}
+end
+
+module AbbreviatedTraces
+    # inlined frames print without argument types, which the checks below match on
+    @noinline outer(x) = inner(x)
+    @noinline inner(x) = sum([1, 2, 3]; dims = x)
+end
+
+@testset "abbreviated stacktraces" begin
+    trace = try
+        AbbreviatedTraces.outer("not a dimension")
+    catch
+        Base.process_backtrace(stacktrace(catch_backtrace()))
+    end
+
+    function render(io::IO, shown = trace)
+        Base.show_backtrace(io, shown)
+        return String(take!(io.io))
+    end
+    hidden = Ref(false)
+    abbreviated = render(IOContext(IOBuffer(), :stacktrace_frames_hidden => hidden))
+    full = render(IOContext(IOBuffer()))
+
+    @test hidden[]
+    @test occursin("⋮ internal", abbreviated)
+    @test occursin("Base", abbreviated)
+    @test !occursin("⋮", full)
+
+    # the frames the user wrote stay, and keep the numbers they have in the full trace
+    for frame in ("inner(x::String)", "outer(x::String)")
+        @test occursin(frame, abbreviated)
+        @test match(Regex("\\[(\\d+)\\] \\Q$frame\\E"), abbreviated)[1] ==
+              match(Regex("\\[(\\d+)\\] \\Q$frame\\E"), full)[1]
+    end
+
+    # the frame a run of user code called into names what rejected the call
+    @test occursin(r"\[\d+\] sum\b", abbreviated)
+    # while the frames below it, which are Base's own business, are gone
+    @test occursin("reduced_indices", full)
+    @test !occursin("reduced_indices", abbreviated)
+    @test count("\n", abbreviated) < count("\n", full)
+
+    # a trace with nothing of the user's in it is shown whole
+    internal = Any[entry for entry in trace if Base._is_julia_source(string(entry[1].file))]
+    all_internal = Ref(false)
+    whole = render(IOContext(IOBuffer(), :stacktrace_frames_hidden => all_internal), internal)
+    @test !all_internal[]
+    @test !occursin("⋮", whole)
+
+    function locations(flags...)
+        found = Tuple{String, Int}[]
+        render(IOContext(IOBuffer(), :last_shown_line_infos => found, flags...))
+        return found
+    end
+    # the REPL's editor shortcut finds a frame by the number the full trace gives it
+    @test locations(:stacktrace_frames_hidden => hidden) == locations() ==
+          [(string(entry[1].file), entry[1].line) for entry in trace]
+
+    # asking for abbreviation outright needs no flag to carry the request
+    withenv("JULIA_STACKTRACE_ABBREVIATED" => "true") do
+        @test occursin("⋮ internal", render(IOContext(IOBuffer())))
+    end
+end
+
+@testset "frames of Julia's own code are told apart from a user's" begin
+    @test Base._is_julia_source("array.jl")
+    @test Base._is_julia_source(joinpath(Sys.STDLIB, "Random", "src", "misc.jl"))
+    # the REPL's pseudo-files and code passed to `-e` carry no extension
+    @test !Base._is_julia_source("REPL[1]")
+    @test !Base._is_julia_source("none")
+    @test !Base._is_julia_source(@__FILE__)
+    # `include_string` names a file relative to nothing, which Base's own do not share
+    @test Base._is_julia_source("./array.jl")
+    @test !Base._is_julia_source("user_code.jl")
+    # and may even reuse a Base file name, which the frame's module then tells apart
+    reused = Module()
+    include_string(reused, "@noinline g() = error(\"g\")", "array.jl")
+    frames = try
+        Base.invokelatest(reused.g)
+    catch
+        stacktrace(catch_backtrace())
+    end
+    user = frames[findfirst(frame -> frame.func === :g, frames)]
+    @test Base._is_julia_source(string(user.file)) && !Base._is_julia_source(user)
+    @test Base._is_julia_source(frames[findfirst(frame -> frame.func === :error, frames)])
+    # Julia's test suite and a depot living beside its sources are not Julia's own code
+    sharedir = abspath(Sys.BINDIR, Base.DATAROOTDIR, "julia")
+    @test !Base._is_julia_source(joinpath(sharedir, "test", "errorshow.jl"))
+    @test !Base._is_julia_source(joinpath(sharedir, "dev", "Example", "src", "Example.jl"))
+    @test Base._is_julia_source(joinpath(sharedir, "base", "array.jl"))
+    @test !Base._is_julia_source(joinpath(sharedir, "stdlib-extras", "x.jl"))
+    for depot in DEPOT_PATH
+        @test Base._is_julia_source(joinpath(depot, "packages", "Pkg", "src", "Pkg.jl"))
+        # a package checked out for development is the user's own code
+        @test !Base._is_julia_source(joinpath(depot, "dev", "Example", "src", "Example.jl"))
+    end
+    saved = copy(DEPOT_PATH)
+    try
+        copy!(DEPOT_PATH, ["relative-depot"])
+        @test Base._is_julia_source(abspath("relative-depot", "packages", "Pkg", "src", "Pkg.jl"))
+    finally
+        copy!(DEPOT_PATH, saved)
+    end
+end
+
+module RecursiveTraces
+    descend(depth) = depth == 0 ? error("bottom") : only(map(descend, [depth - 1]))
+end
+
+@testset "abbreviated stacktraces inside a repeated cycle" begin
+    trace = try
+        RecursiveTraces.descend(30)
+    catch
+        Base.process_backtrace(stacktrace(catch_backtrace()))
+    end
+    render(io::IO) = (Base.show_backtrace(io, trace); String(take!(io.io)))
+    full = render(IOContext(IOBuffer()))
+    abbreviated = render(IOContext(IOBuffer(), :stacktrace_frames_hidden => Ref(false)))
+
+    # the recursion is still bracketed once, and Base's frames inside it are hidden
+    @test count("┌", abbreviated) == count("╰", abbreviated) == 1
+    @test occursin("repeated 30 times", abbreviated)
+    @test occursin(r"│ +⋮ internal @ Base", abbreviated)
+    @test count("\n", abbreviated) < count("\n", full)
+    numbers(text) = [m[1] for m in eachmatch(r"\[(\d+)\] descend", text)]
+    @test !isempty(numbers(abbreviated)) && numbers(abbreviated) ⊆ numbers(full)
+
+    # a run of hidden frames that a cycle opens or closes on carries the bracket itself
+    entry(name, file) = (Base.StackFrame(name, Symbol(file), 1), 1)
+    synthetic = Any[entry(:u1, "/user/a.jl"), entry(:b2, "b.jl"), entry(:b3, "b.jl"),
+                    entry(:u4, "/user/a.jl"), entry(:b5, "b.jl")]
+    function shown(cycles, kept)
+        io = IOBuffer()
+        Base.show_processed_backtrace(io, synthetic, 20, copy(cycles), 1; print_linebreaks = false, kept)
+        return String(take!(io))
+    end
+    kept = [true, false, false, true, false]
+    opening = shown([(2, 3, 5)], kept)
+    @test occursin(r"┌ +⋮ internal", opening)
+    @test occursin("[4] u4", opening) && occursin("[4] u4", shown([(2, 3, 5)], nothing))
+    closing = shown([(1, 2, 5)], kept)
+    @test occursin(r"│ +⋮ internal\n ╰", closing)
+    @test occursin("[12] u4", closing) && occursin("[12] u4", shown([(1, 2, 5)], nothing))
+
+    # a hidden frame repeating inside a cycle keeps the numbers of the frames after the cycle
+    repeating = Any[entry(:u1, "/user/a.jl"), (Base.StackFrame(:b2, :b_file, 1), 3),
+                    entry(:u3, "/user/a.jl"), entry(:u4, "/user/a.jl")]
+    function shown_repeating(kept)
+        io = IOBuffer()
+        Base.show_processed_backtrace(io, repeating, 99, [(1, 3, 5)], 1; print_linebreaks = false, kept)
+        return String(take!(io))
+    end
+    @test occursin("[26] u4", shown_repeating(nothing))
+    @test occursin("[26] u4", shown_repeating([true, false, true, true]))
+end
+
+module KeywordSuggestions
+    struct Marker end
+    scaled(x; scale = 1) = x * scale
+    pair(x, y) = (x, y)
+    slurpy(x::Marker; kws...) = (x, kws)
+    unnamed(::Int, y) = y
+    overloaded(x::Integer; scale = 1) = x * scale
+    overloaded(x::AbstractString; kws...) = (x, kws)
+end
+
+@testset "keyword argument suggestions" begin
+    @test occursin("did you mean `scale`?",
+                   sprint(showerror, try KeywordSuggestions.scaled(2; scal = 5) catch err; err end))
+
+    # a name resembling nothing on offer draws no suggestion
+    @test !occursin("did you mean",
+                    sprint(showerror, try KeywordSuggestions.scaled(2; bogus = 5) catch err; err end))
+
+    # positional parameters are nameable, so their names are offered too
+    @test occursin("did you mean `x`?",
+                   sprint(showerror, try KeywordSuggestions.pair(xx = 1, y = 2) catch err; err end))
+
+    # a method slurping keywords accepts every name, so none of them is misspelled
+    @test !occursin("did you mean",
+                    sprint(showerror, try KeywordSuggestions.slurpy(1; scal = 1) catch err; err end))
+
+    # `sort` forwards its slurped keywords, so the error names `sort!`, which declares each one
+    @test occursin("did you mean `lt`?",
+                   sprint(showerror, try sort([2, 1]; ltt = <) catch err; err end))
+
+    # a slurped `kwargs...` is not a keyword name
+    @test issetequal(Base.nameable_keywords(KeywordSuggestions.scaled), [:scale, :x])
+    @test Base.nameable_keywords(KeywordSuggestions.slurpy) == [:x]
+    # an unnamed parameter cannot be passed by name, so no placeholder is offered
+    @test Base.nameable_keywords(KeywordSuggestions.unnamed) == [:y]
+    @test !Base.accepts_any_keyword(KeywordSuggestions.scaled)
+    @test Base.accepts_any_keyword(KeywordSuggestions.slurpy)
+
+    # an overload the positional arguments cannot reach neither silences nor supplies names
+    @test occursin("did you mean `scale`?",
+                   sprint(showerror, try KeywordSuggestions.overloaded(1; scal = 2) catch err; err end))
+    @test !Base.accepts_any_keyword(KeywordSuggestions.overloaded, Tuple{Int})
+
+    @test Base.closest_name(:abcd, [:abcd]) === nothing
+    @test Base.closest_name(:abcd, [:abce, :abcd, :abdd]) === :abce
+    # a name far longer than every candidate resembles none of them
+    @test Base.closest_name(Symbol("a"^200), [:a, :aa]) === nothing
+end
+
+module UndefVarSuggestions
+    thing_one = 1
+end
+
+module UndefVarExporter
+    export exported_thing
+    exported_thing = 1
+end
+
+module UndefVarUsings
+    using ..UndefVarExporter
+end
+
+@testset "undefined variable suggestions" begin
+    @test occursin("Did you mean `thing_one`?",
+                   sprint(showerror, try UndefVarSuggestions.thing_two catch err; err end))
+
+    # a name resembling nothing in scope draws no suggestion
+    @test !occursin("Did you mean",
+                    sprint(showerror, try UndefVarSuggestions.zzqqxxvvwwyy catch err; err end))
+
+    # names exported by Base need no qualification, so they are offered too
+    @test occursin("Did you mean `isnothing`?",
+                   sprint(showerror, try UndefVarSuggestions.isnohting catch err; err end))
+
+    # names exported by a `using` module need no qualification either
+    @test occursin("Did you mean `exported_thing`?",
+                   sprint(showerror, try UndefVarUsings.exported_thin catch err; err end))
 end

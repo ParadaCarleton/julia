@@ -56,12 +56,75 @@ static int typeenv_has_ne(jl_typeenv_t *env, jl_tvar_t *v) JL_NOTSAFEPOINT
 }
 
 
+static int free_typevars_walk(jl_value_t *t, int pos, jl_typeenv_t *binders, void *ctx) JL_NOTSAFEPOINT;
+
+// Is a field or union member of type `t` boxed, whatever is substituted for the typevars free
+// outside `env`? A name without `mayinlinealloc` is; so is a `Type{X}`, unless `X` may yet
+// become `Union{}`, whose class is stored as the `TypeofBottom` singleton.
+static int layout_always_boxed(jl_value_t *t, jl_typeenv_t *env) JL_NOTSAFEPOINT
+{
+    t = normalize_typeofbottom_layout_alias(t);
+    if (jl_is_datatype(t))
+        return !((jl_datatype_t*)t)->name->mayinlinealloc;
+    return jl_is_some_Type(t) && !free_typevars_walk(t, 0, env, NULL);
+}
+
+// the members of a union, in whatever nesting of `Union` and `UnionAll` bodies they are found
+static int union_member_visit(jl_value_t *v, int pos, jl_typeenv_t *binders, void *ctx) JL_NOTSAFEPOINT
+{
+    if (pos & (JL_WALK_LB | JL_WALK_UB))
+        return -1;
+    if (jl_is_uniontype(v) || jl_is_unionall(v))
+        return 0;
+    if (jl_is_intersecttype(v) || jl_is_typeapp(v))
+        return 1; // substitution may make it any type
+    int free = free_typevars_walk(v, 0, binders, NULL);
+    if (!free && jl_is_typevar(v)) // bound here, but its bounds may yet be substituted
+        free = free_typevars_walk(((jl_tvar_t*)v)->lb, 0, binders, NULL) ||
+               free_typevars_walk(((jl_tvar_t*)v)->ub, 0, binders, NULL);
+    int boxed = (pos & JL_WALK_UNIONALL) || layout_always_boxed(v, binders); // a `UnionAll` member is boxed
+    arraylist_push((arraylist_t*)ctx, v);
+    arraylist_push((arraylist_t*)ctx, (void*)(uintptr_t)((free ? 1 : 0) | (boxed ? 0 : 2)));
+    return -1;
+}
+
+JL_TYPE_WALKER(union_members_walk, union_member_visit)
+
+// Substituting the typevars free outside `env` merges two members of `u` only by making one
+// a subtype of the other, which needs their type names' supertype chains to meet. Where
+// they do not, the member set will hold under any field layout rule; although the member
+// order does not. A member that may change on its own, as a tuple or `Type{T}` into
+// `Union{}`, is handled in `layout_uses_free_typevars`.
+static int union_members_may_coincide(jl_value_t *u, jl_typeenv_t *env) JL_NOTSAFEPOINT
+{
+    arraylist_t members; // pairs: a member, and flags (1: has typevars free outside `env`, 2: may be stored inline)
+    arraylist_new(&members, 0);
+    int r = union_members_walk(u, 0, env, &members);
+    size_t i, j, n = members.len;
+    for (i = 0; !r && i < n; i += 2) {
+        jl_value_t *a = (jl_value_t*)members.items[i];
+        for (j = i + 2; !r && j < n; j += 2) {
+            uintptr_t flags = (uintptr_t)members.items[i + 1] | (uintptr_t)members.items[j + 1];
+            if (flags != 3) // closed members never merge; boxed ones merge unseen
+                continue;
+            jl_value_t *b = (jl_value_t*)members.items[j];
+            r = jl_is_datatype(b) ? tname_intersection(a, ((jl_datatype_t*)b)->name, 0) :
+                jl_is_datatype(a) ? tname_intersection(b, ((jl_datatype_t*)a)->name, 0) : 1;
+        }
+    }
+    arraylist_free(&members);
+    return r;
+}
+
 static int layout_uses_free_typevars(jl_value_t *v, jl_typeenv_t *env) JL_CANSAFEPOINT
 {
     while (1) {
         if (jl_is_typevar(v))
             return !typeenv_has(env, (jl_tvar_t*)v);
         if (jl_is_typeapp(v))
+            return 1;
+        // substituting into a `UnionAll` (as into its bounds) may fix its vars
+        if (jl_is_unionall(v) && free_typevars_walk(v, 0, env, NULL))
             return 1;
         while (jl_is_unionall(v)) {
             jl_unionall_t *ua = (jl_unionall_t*)v;
@@ -76,7 +139,7 @@ static int layout_uses_free_typevars(jl_value_t *v, jl_typeenv_t *env) JL_CANSAF
             jl_datatype_t *dt = (jl_datatype_t*)v;
             if (dt->isconcretetype)
                 return 0;
-            if (dt->layout || !dt->name->mayinlinealloc)
+            if (dt->layout || layout_always_boxed(v, env))
                 return 0;
             if (dt->name == jl_namedtuple_typename) {
                 jl_value_t *names = jl_tparam0(dt);
@@ -99,12 +162,24 @@ static int layout_uses_free_typevars(jl_value_t *v, jl_typeenv_t *env) JL_CANSAF
             }
             return 0;
         }
-        else if (jl_is_uniontype(v) || jl_is_intersecttype(v)) {
+        else if (jl_is_uniontype(v)) {
+            if (union_members_may_coincide(v, env))
+                return 1;
+            int i, n = jl_count_union_components(v);
+            for (i = 0; i < n - 1; i++) {
+                if (layout_uses_free_typevars(jl_nth_union_component(v, i), env))
+                    return 1;
+            }
+            v = jl_nth_union_component(v, n - 1);
+        }
+        else if (jl_is_intersecttype(v)) {
             if (layout_uses_free_typevars(((jl_uniontype_t*)v)->a, env))
                 return 1;
            v = ((jl_uniontype_t*)v)->b;
         }
         else if (jl_is_some_Type(v)) {
+            if (layout_always_boxed(v, env))
+                return 0;
             v = jl_some_Type_T(v);
         }
         else if (jl_is_vararg(v)) {
@@ -163,7 +238,7 @@ static int unionall_has_free_typevars(jl_unionall_t *u) JL_NOTSAFEPOINT
     if (r >= 0)
         return r;
     jl_typeenv_t binder = { u->var, NULL, NULL };
-    r = free_typevars_walk(u->var->lb, JL_WALK_UNIONALL, NULL, NULL) ||
+    r = free_typevars_walk(u->var->lb, JL_WALK_UNIONALL | JL_WALK_LB, NULL, NULL) ||
         free_typevars_walk(u->var->ub, JL_WALK_UNIONALL | JL_WALK_UB, NULL, NULL) ||
         free_typevars_walk(u->body, JL_WALK_UNIONALL, &binder, NULL);
     return jl_unionall_set_flag(u, JL_UNIONALL_FREEVARS_KNOWN, JL_UNIONALL_FREEVARS, r);
@@ -1223,7 +1298,8 @@ static jl_value_t *lookup_typevalue(jl_typename_t *tn, jl_value_t *key1, jl_valu
     }
 }
 
-static int cache_insert_type_set_(jl_svec_t *a, jl_datatype_t *val, uint_t hv, int atomic)
+// returns 1 + the probe distance, or 0 if full
+static size_t cache_insert_type_set_(jl_svec_t *a, jl_datatype_t *val, uint_t hv, int atomic)
 {
     _Atomic(jl_value_t*) *tab = (_Atomic(jl_value_t*)*)jl_svec_data(a);
     size_t sz = jl_svec_len(a);
@@ -1242,7 +1318,7 @@ static int cache_insert_type_set_(jl_svec_t *a, jl_datatype_t *val, uint_t hv, i
                 jl_atomic_store_release(&tab[index], (jl_value_t*)val);
             else
                 jl_atomic_store_relaxed(&tab[index], (jl_value_t*)val);
-            return 1;
+            return iter + 1;
         }
         index = (index + 1) & (sz - 1);
         iter++;
@@ -1256,15 +1332,27 @@ static void cache_insert_type_set(jl_datatype_t *val, uint_t hv) JL_CANSAFEPOINT
     jl_svec_t *a = jl_atomic_load_relaxed(&val->name->cache);
     while (1) {
         JL_GC_PROMISE_ROOTED(a);
-        if (cache_insert_type_set_(a, val, hv, 1))
+        size_t probe = cache_insert_type_set_(a, val, hv, 1);
+        size_t sz = jl_svec_len(a);
+        if (probe) {
+            if (probe - 1 <= jl_table_long_probe(sz))
+                return;
+            jl_value_t **tab = jl_svec_data(a);
+            size_t step = jl_table_sample_stride(sz), n = 0;
+            for (size_t i = 0; i < sz; i += step)
+                n += tab[i] != jl_nothing;
+            if (2 * n * step <= sz)
+                return;
+            a = cache_rehash_set(a, sz << 1);
+            jl_gc_write_atomic(val->name, val->name->cache, jl_svec_t, a, release);
             return;
+        }
 
         /* table full */
         /* rehash to grow and retry the insert */
         /* it's important to grow the table really fast; otherwise we waste */
         /* lots of time rehashing all the keys over and over. */
         size_t newsz;
-        size_t sz = jl_svec_len(a);
         if (sz < HT_N_INLINE)
             newsz = HT_N_INLINE;
         else if (sz >= (1 << 19) || (sz <= (1 << 8)))
@@ -2059,7 +2147,7 @@ void jl_precompute_memoized_dt(jl_datatype_t *dt, int cacheable)
         }
         if (jl_is_vararg(p))
             p = ((jl_vararg_t*)p)->T;
-        if (istuple && dt->has_concrete_subtype) {
+        else if (istuple && dt->has_concrete_subtype) {
             // tuple types like Tuple{:x} and Tuple{Union{}} cannot have instances
             if (p && !jl_is_type(p) && !jl_is_typevar(p))
                 dt->has_concrete_subtype = 0;
@@ -2321,6 +2409,15 @@ static jl_value_t *inst_datatype_inner(jl_datatype_t *dt, jl_svec_t *p, jl_value
         size_t i;
         for (i = 0; i < ntp; i++) {
             jl_value_t *pi = iparams[i];
+            if (jl_is_vararg(pi) && !((jl_vararg_t*)pi)->T && jl_anytuple_type) {
+                // normalize Tuple{..., Vararg} to Tuple{..., Vararg{Any}}, so the
+                // two spellings are `===` (the replacement is globally rooted)
+                pi = jl_tparam0(jl_anytuple_type);
+                if (p)
+                    jl_gc_write(p, iparams[i], jl_value_t, pi);
+                else
+                    iparams[i] = pi;
+            }
             if (jl_is_vararg(pi) && jl_unwrap_vararg(pi) == jl_bottom_type) {
                 jl_value_t *va1 = jl_unwrap_vararg_num(pi);
                 if (va1 && jl_is_long(va1)) {
@@ -3352,7 +3449,7 @@ void jl_init_types(void) JL_GC_DISABLED
     jl_method_table = jl_new_method_table(jl_symbol("methodtable"), core);
 
     jl_emptysvec = (jl_svec_t*)jl_gc_permobj(ct->ptls, sizeof(void*), jl_simplevector_type, 0);
-    jl_set_typetagof(jl_emptysvec, jl_simplevector_tag, GC_OLD_MARKED);
+    jl_set_typetagof(jl_emptysvec, jl_simplevector_tag, GC_PERM_BITS);
     jl_svec_set_len_unsafe(jl_emptysvec, 0);
 
     jl_any_type = (jl_datatype_t*)jl_new_abstracttype((jl_value_t*)jl_symbol("Any"), core, NULL, jl_emptysvec);
@@ -3484,7 +3581,7 @@ void jl_init_types(void) JL_GC_DISABLED
                                            jl_emptysvec, jl_emptysvec, jl_emptysvec, 0, 0, 0);
     XX(typeofbottom);
     jl_bottom_type = jl_gc_permobj(ct->ptls, 0, jl_typeofbottom_type, 0);
-    jl_set_typetagof(jl_bottom_type, jl_typeofbottom_tag, GC_OLD_MARKED);
+    jl_set_typetagof(jl_bottom_type, jl_typeofbottom_tag, GC_PERM_BITS);
     jl_typeofbottom_type->instance = jl_bottom_type;
 
     jl_unionall_type = jl_new_datatype(jl_symbol("UnionAll"), core, jl_anytype_type, jl_emptysvec,

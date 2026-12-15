@@ -11,15 +11,17 @@ include("irutils.jl")
 include("newinterp.jl")
 
 # Inlined IR drops coverage effects when the process does not instrument the
-# inlinee. Every coverage scope instruments this user module.
+# inlinee. Code from file `:none` in this user module is instrumented by the
+# `user` and `all` scopes, never by `@path`.
+coverage_instrumented = Base.JLOptions().code_coverage in (1, 2)
 coverage_strip_callee() = nothing
 let mi = Base.method_instance(coverage_strip_callee, ()),
     src = make_codeinfo(Any[Expr(:code_coverage_effect), ReturnNode(nothing)];
                         ssavaluetypes=Any[Nothing, Nothing],
                         slottypes=Any[typeof(coverage_strip_callee)], slotnames=[:self])
     ir, _, _ = Compiler.retrieve_ir_for_inlining(mi, src, true)
-    instrumented = Base.JLOptions().code_coverage != 0
-    @test any(stmt -> isexpr(stmt, :code_coverage_effect), ir.stmts.stmt) == instrumented
+    @test Compiler.should_insert_coverage(@__MODULE__, src.debuginfo) == coverage_instrumented
+    @test any(stmt -> isexpr(stmt, :code_coverage_effect), ir.stmts.stmt) == coverage_instrumented
     @test isexpr(src.code[1], :code_coverage_effect)
 end
 
@@ -27,7 +29,7 @@ end
 # markers; count mode always inserts it. The rule only applies when the process
 # instruments the callee.
 coverage_entry_callee() = nothing
-if Base.JLOptions().code_coverage != 0
+if coverage_instrumented
     let mi = Base.method_instance(coverage_entry_callee, ())
         for has_marker in (false, true)
             code = has_marker ? Any[Expr(:code_coverage_effect), ReturnNode(nothing)] :
@@ -1697,44 +1699,46 @@ using .Compiler: is_declared_inline, is_declared_noinline
     # @inline, @noinline, @constprop
     let @inline f(::Any; x::Int=1) = 2x
         @test is_declared_inline(only(methods(f)))
-        @test is_declared_inline(only(methods(Core.kwcall, (Any, typeof(f), Vararg))))
+        @test is_declared_inline(which(Core.kwcall, (NamedTuple, typeof(f), Any)))
     end
     let @noinline f(::Any; x::Int=1) = 2x
         @test is_declared_noinline(only(methods(f)))
-        @test is_declared_noinline(only(methods(Core.kwcall, (Any, typeof(f), Vararg))))
+        @test is_declared_noinline(which(Core.kwcall, (NamedTuple, typeof(f), Any)))
     end
     let Base.@constprop :aggressive f(::Any; x::Int=1) = 2x
         @test Compiler.is_aggressive_constprop(only(methods(f)))
-        @test Compiler.is_aggressive_constprop(only(methods(Core.kwcall, (Any, typeof(f), Vararg))))
+        @test Compiler.is_aggressive_constprop(which(Core.kwcall, (NamedTuple, typeof(f), Any)))
     end
     let Base.@constprop :none f(::Any; x::Int=1) = 2x
         @test Compiler.is_no_constprop(only(methods(f)))
-        @test Compiler.is_no_constprop(only(methods(Core.kwcall, (Any, typeof(f), Vararg))))
+        @test Compiler.is_no_constprop(which(Core.kwcall, (NamedTuple, typeof(f), Any)))
     end
     # @nospecialize
+    nospecialized(m::Method, i::Int) = m.nospecialize & (1 << (i-1)) != 0
+    nospecialized(m::Method) = [nospecialized(m, i) for i in 1:m.nargs-1]
     let f(@nospecialize(A::Any); x::Int=1) = 2x
-        @test only(methods(f)).nospecialize == 1
-        @test only(methods(Core.kwcall, (Any, typeof(f), Vararg))).nospecialize == 4
+        @test nospecialized(only(methods(f))) == [true]
+        @test nospecialized(which(Core.kwcall, (NamedTuple, typeof(f), Any))) == [false, false, true]
     end
     let f(::Any; x::Int=1) = (@nospecialize; 2x)
-        @test only(methods(f)).nospecialize == -1
-        @test only(methods(Core.kwcall, (Any, typeof(f), Vararg))).nospecialize == -1
+        @test nospecialized(only(methods(f))) == [true]
+        @test nospecialized(which(Core.kwcall, (NamedTuple, typeof(f), Any))) == [true, true, true]
     end
     # Base.@assume_effects
     let Base.@assume_effects :notaskstate f(::Any; x::Int=1) = 2x
         @test Compiler.decode_effects_override(only(methods(f)).purity).notaskstate
-        @test Compiler.decode_effects_override(only(methods(Core.kwcall, (Any, typeof(f), Vararg))).purity).notaskstate
+        @test Compiler.decode_effects_override(which(Core.kwcall, (NamedTuple, typeof(f), Any)).purity).notaskstate
     end
     # propagate multiple metadata also
     let @inline Base.@assume_effects :notaskstate Base.@constprop :aggressive f(::Any; x::Int=1) = (@nospecialize; 2x)
         @test is_declared_inline(only(methods(f)))
         @test Compiler.is_aggressive_constprop(only(methods(f)))
-        @test is_declared_inline(only(methods(Core.kwcall, (Any, typeof(f), Vararg))))
-        @test Compiler.is_aggressive_constprop(only(methods(Core.kwcall, (Any, typeof(f), Vararg))))
-        @test only(methods(f)).nospecialize == -1
-        @test only(methods(Core.kwcall, (Any, typeof(f), Vararg))).nospecialize == -1
+        @test is_declared_inline(which(Core.kwcall, (NamedTuple, typeof(f), Any)))
+        @test Compiler.is_aggressive_constprop(which(Core.kwcall, (NamedTuple, typeof(f), Any)))
+        @test nospecialized(only(methods(f))) == [true]
+        @test nospecialized(which(Core.kwcall, (NamedTuple, typeof(f), Any))) == [true, true, true]
         @test Compiler.decode_effects_override(only(methods(f)).purity).notaskstate
-        @test Compiler.decode_effects_override(only(methods(Core.kwcall, (Any, typeof(f), Vararg))).purity).notaskstate
+        @test Compiler.decode_effects_override(which(Core.kwcall, (NamedTuple, typeof(f), Any)).purity).notaskstate
     end
 end
 

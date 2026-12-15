@@ -296,12 +296,12 @@ syntaxes:
 
 ```jldoctest
 julia> x -> x^2 + 2x - 1
-#2 (generic function with 1 method)
+#1 (generic function with 1 method)
 
 julia> function (x)
            x^2 + 2x - 1
        end
-#5 (generic function with 1 method)
+#3 (generic function with 1 method)
 ```
 
 Each statement creates a function taking one argument `x` and returning the value of the polynomial `x^2 +
@@ -554,8 +554,9 @@ as that does not affect method dispatch:
 
 ```jldoctest
 julia> f(x..., y) = x
-ERROR: syntax: invalid "..." on non-final argument
-Stacktrace:
+ERROR: syntax: `...` may only be used on the final parameter
+@ none:1
+└───Expression: (... x)
 [...]
 
 julia> f((x..., y)) = x
@@ -884,6 +885,27 @@ also contains a value for `width`. In such a case the rightmost occurrence takes
 this example, `width` is certain to have the value `2`. However, explicitly specifying the same keyword
 argument multiple times, for example `plot(x, y, width=2, width=3)`, is not allowed and results in
 a syntax error.
+
+## Positional Arguments Passed by Name
+
+A positional argument may also be supplied by the name it is declared with:
+
+```jldoctest
+julia> divide(numerator, denominator) = numerator / denominator;
+
+julia> divide(denominator = 4, numerator = 6)
+1.5
+
+julia> divide(6, denominator = 4)
+1.5
+```
+
+The names are matched against the declared parameters of every method of the function, and the
+values are moved into position before dispatch, so the usual type-based method selection applies
+to the reordered call. Naming a parameter behaves exactly as supplying it positionally would: a
+vararg tail is not nameable and stays empty unless positional arguments fill it, just as in
+`f(x, rest...)` called as `f(1)`. When two methods declare the same parameter names in different
+orders the call is ambiguous and raises an `ArgumentError`.
 
 ## Evaluation Scope of Default Values
 
