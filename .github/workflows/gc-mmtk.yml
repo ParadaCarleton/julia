@@ -1,0 +1,42 @@
+# Build v1.14.0-beta2 with the MMTk collector, publish each distribution, then run the GC tests on it.
+name: MMTk build
+on:
+  push: { branches: [experiment/gc-mmtk-beta2] }
+  workflow_dispatch:
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 300
+    strategy:
+      fail-fast: false
+      matrix:
+        plan: [StickyImmix, ConcurrentImmix]
+    env:
+      # the CPU target of the old-page experiment build, so timings compare like with like
+      JULIA_CPU_TARGET: 'generic;sandybridge,-xsaveopt,clone_all;haswell,-rdrnd,base(1);x86-64-v4,-rdrnd,base(1)'
+    steps:
+      - uses: actions/checkout@v4
+      # bindgen needs libclang; rustup installs the toolchain that src/gc-mmtk/mmtk_julia/rust-toolchain pins
+      - run: sudo apt-get install -y libclang-dev
+      - run: rustup show active-toolchain || rustup toolchain install
+        working-directory: src/gc-mmtk/mmtk_julia
+      - run: |
+          mkdir -p out
+          make -j$(nproc) WITH_THIRD_PARTY_GC=mmtk MMTK_PLAN=${{ matrix.plan }} > out/build.log 2>&1 || { tail -80 out/build.log; exit 1; }
+          ./julia -e 'println("GC ", unsafe_string(ccall(:jl_gc_active_impl, Cstring, ()))); GC.gc(); GC.gc(false); println("collections ", Base.gc_num().pause)'
+          make -j$(nproc) WITH_THIRD_PARTY_GC=mmtk MMTK_PLAN=${{ matrix.plan }} binary-dist > out/binary-dist.log 2>&1 || { tail -80 out/binary-dist.log; exit 1; }
+          tar --use-compress-program='zstd -T0 -10' -cf out/julia-mmtk-${{ matrix.plan }}-linux-x86_64.tar.zst julia-*/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: julia-mmtk-${{ matrix.plan }}-linux-x86_64
+          path: out/julia-mmtk-${{ matrix.plan }}-linux-x86_64.tar.zst
+          compression-level: 0
+      # The GC tests and the threading tests, for whether this collector runs ordinary Julia code.
+      - run: ./julia --check-bounds=yes --startup-file=no test/runtests.jl gc threads 2>&1 | tee out/tests.log | tail -40
+        continue-on-error: true
+      - if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: gc-mmtk-${{ matrix.plan }}-out
+          path: out/*.log
+          if-no-files-found: ignore
