@@ -195,7 +195,7 @@ function compile_pop_exception(ctx, srcref, src_tokens, dest_tokens)
     # It's enough to check the token on the top of the dest stack.
     n = length(dest_tokens)
     jump_ok = n == 0 || (n <= length(src_tokens) && syntax_id(dest_tokens[n]) == syntax_id(src_tokens[n]))
-    jump_ok || throw(LoweringError(srcref, "Attempt to jump into catch block"))
+    jump_ok || throw(LoweringError(srcref, "attempt to jump into catch block"))
     if n < length(src_tokens)
         @ast ctx srcref [:pop_exception src_tokens[n+1]]
     else
@@ -206,7 +206,7 @@ end
 function compile_leave_handler(ctx, srcref, src_tokens, dest_tokens)
     n = length(dest_tokens)
     jump_ok = n == 0 || (n <= length(src_tokens) && syntax_id(dest_tokens[n]) == syntax_id(src_tokens[n]))
-    jump_ok || throw(LoweringError(srcref, "Attempt to jump into try block"))
+    jump_ok || throw(LoweringError(srcref, "attempt to jump into try block"))
     if n < length(src_tokens)
         @ast ctx srcref [:leave reverse(src_tokens[n+1:end])...]
     else
@@ -419,6 +419,14 @@ function compile_condition_term(ctx, ex)
     return cond
 end
 
+# note (&& 1 (&&)) becomes (&& 1), like in flisp.  Is that what we want?
+function flatten_ex(ex, terms=SyntaxList())
+    for e in children(ex)
+        head(e) === head(ex) ? flatten_ex(e, terms) : push!(terms, e)
+    end
+    @mknode(ex; children=terms)
+end
+
 # flisp: emit-cond
 function compile_conditional(ctx, ex, false_label)
     if head(ex) == :block && numchildren(ex) >= 1
@@ -433,25 +441,22 @@ function compile_conditional(ctx, ex, false_label)
     if k == :||
         true_label = make_label(ctx, test)
         for (i,e) in enumerate(children(test))
-            c = compile_condition_term(ctx, e)
-            isnothing(c) && break
             if i < numchildren(test)
                 next_term_label = make_label(ctx, test)
                 # Jump over short circuit
-                emit(ctx, @ast ctx e [:gotoifnot c next_term_label])
+                compile_conditional(ctx, e, next_term_label)
                 # Short circuit to true
                 emit(ctx, @ast ctx e [:goto true_label])
                 emit(ctx, next_term_label)
             else
-                emit(ctx, @ast ctx e [:gotoifnot c false_label])
+                compile_conditional(ctx, e, false_label)
             end
         end
+        isempty(children(test)) && emit(ctx, @ast ctx test [:goto false_label])
         emit(ctx, true_label)
     elseif k == :&&
         for e in children(test)
-            c = compile_condition_term(ctx, e)
-            isnothing(c) && break
-            emit(ctx, @ast ctx e [:gotoifnot c false_label])
+            compile_conditional(ctx, e, false_label)
         end
     else
         c = compile_condition_term(ctx, test)
@@ -806,7 +811,7 @@ function compile(ctx::LinearIRContext, ex, needs_value, in_tail_pos)
         # Skip duplicate check for default-scope labels (loop-exit, loop-cont) which allow nesting
         if nk.name != "loop-exit" && nk.name != "loop-cont"
             if haskey(ctx.symbolic_jump_targets, nk) || nk in ctx.symbolic_block_labels
-                throw(LoweringError(ex, "Label `$(nk.name)` defined multiple times"))
+                throw(LoweringError(ex, "label `$(nk.name)` defined multiple times"))
             end
             push!(ctx.symbolic_block_labels, nk)
         end
@@ -852,7 +857,7 @@ function compile(ctx::LinearIRContext, ex, needs_value, in_tail_pos)
         label = emit_label(ctx, ex)
         nk = NameKey(ex)
         if haskey(ctx.symbolic_jump_targets, nk) || nk in ctx.symbolic_block_labels
-            throw(LoweringError(ex, "Label `$(nk.name)` defined multiple times"))
+            throw(LoweringError(ex, "label `$(nk.name)` defined multiple times"))
         end
         push!(ctx.symbolic_jump_targets, nk=>JumpTarget(label, ctx))
         if in_tail_pos
@@ -875,6 +880,22 @@ function compile(ctx::LinearIRContext, ex, needs_value, in_tail_pos)
         else
             nothing
         end
+    elseif k === :&& || k === :||
+        v = @stm flatten_ex(ex) begin
+            [:&&] -> @ast ctx ex true::value
+            [:||] -> @ast ctx ex false::value
+            [:&& x] -> x
+            [:|| x] -> x
+            [:&& xs... x] -> @ast ctx ex [:if [:&& xs...] x false::value]
+            [:|| x1 xs...] -> if needs_value
+                c = compile_condition_term(ctx, x1)
+                rest = @mknode(ex; head=k, children=xs)
+                isnothing(c) ? rest : @ast ctx ex [:if c c rest]
+            else
+                @ast ctx ex [:if x1 true::value [:|| xs...]]
+            end
+        end
+        compile(ctx, v, needs_value, in_tail_pos)
     elseif k == :if || k == :elseif
         @jl_assert numchildren(ex) <= 3 ex
         has_else = numchildren(ex) > 2
@@ -1096,7 +1117,7 @@ function compile(ctx::LinearIRContext, ex, needs_value, in_tail_pos)
             compile(ctx, ex[1], needs_value, in_tail_pos)
         end
     else
-        throw(LoweringError(ex, "Invalid syntax; $(repr(k))"))
+        throw(LoweringError(ex, "invalid syntax; $(repr(k))"))
     end
 end
 
