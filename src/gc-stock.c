@@ -213,6 +213,12 @@ int prev_sweep_full = 1;
 // Experiment only, from JULIA_GC_OLD_PAGES: 1 skips old pages, 0 walks every page (stock).
 // Mutants: 2 ignores every list invalidation, 3 leaves old pages uncounted.
 static int gc_old_pages_mode = 1;
+
+// Experiment only: set the old-page mode at run time. Call it between collections.
+JL_DLLEXPORT void jl_gc_set_old_pages_mode(int mode)
+{
+    gc_old_pages_mode = mode;
+}
 int current_sweep_full = 0;
 int next_sweep_full = 0;
 int under_pressure = 0;

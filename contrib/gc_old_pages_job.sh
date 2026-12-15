@@ -30,5 +30,3 @@ for round in 1 2; do
         JULIA_GC_OLD_PAGES=$mode "$J" --startup-file=no -t "$cores" --gcthreads="$cores" contrib/gc_page_walk_repro.jl 2>&1 | tee out/repro-mode-$mode-round-$round.log | sed "s/^/REPRO round $round: /"
     done
 done
-# a distribution for later timing jobs
-make -j"${MAKE_JOBS:-$cores}" binary-dist > out/binary-dist.log 2>&1 && tar --use-compress-program='zstd -T0 -10' -cf out/julia-gc-old-pages-linux-x86_64.tar.zst julia-*/ && echo "DIST $(du -h out/julia-gc-old-pages-linux-x86_64.tar.zst | cut -f1)"
