@@ -172,17 +172,19 @@ macro max_methods(n::Int, fdef::Expr)
 end
 
 """
-    Experimental.@compiler_options optimize={0,1,2,3} compile={yes,no,all,min} infer={true,false} max_methods={default,1,2,3,4}
+    Experimental.@compiler_options optimize={0,1,2,3} compile={yes,no,all,min} infer={true,false} max_methods={default,1,2,3,4} strict={true,false}
 
 Set compiler options for code in the enclosing module. Options correspond directly to
-command-line options with the same name, where applicable. The following options
-are currently supported:
+command-line options with the same name, where applicable. Submodules inherit whatever
+the enclosing module set. The following options are currently supported:
 
   * `optimize`: Set optimization level.
   * `compile`: Toggle native code compilation. Currently only `min` is supported, which
     requests the minimum possible amount of compilation.
   * `infer`: Enable or disable type inference. If disabled, implies [`@nospecialize`](@ref).
   * `max_methods`: Maximum number of matching methods considered when running type inference.
+  * `strict`: Reject method definitions that commit type piracy — where neither the
+    function nor any argument type belongs to this module's package.
 """
 macro compiler_options(args...)
     opts = Expr(:block)
@@ -208,6 +210,15 @@ macro compiler_options(args...)
                   a isa Int ? ((1 <= a <= 4) ? a : error("We must have that `1 <= max_methods <= 4`, but `max_methods = $a`.")) :
                   error("invalid argument to \"max_methods\" option")
                 push!(opts.args, Expr(:meta, :max_methods, a))
+            elseif ex.args[1] === :strict
+                a = ex.args[2]
+                if a === true || a === :yes
+                    push!(opts.args, Expr(:meta, :strict, 1))
+                elseif a === false || a === :no
+                    push!(opts.args, Expr(:meta, :strict, 0))
+                else
+                    error("invalid argument to \"strict\" option")
+                end
             else
                 error("unknown option \"$(ex.args[1])\"")
             end
@@ -798,64 +809,6 @@ macro reexport(ex)
     push!(calls.args, :nothing)
 
     return esc(calls)
-end
-
-"""
-    Base.Experimental.@set_syntax_version ver
-
-Sets the syntax version of the current module to `ver`. This overrides settings of `syntax.julia_version` or
-`compat.julia` from Project.toml.
-
-!!! compat "Julia 1.14"
-    This macro was added in Julia 1.14.
-
-!!! warning
-    The new syntax version will take effect only for code parsed after the *invocation* of the result of the macro
-    expansion. This may be unintuitive if the macro is used inside a module body, as the entire module will be parsed
-    before any statements therein are executed, e.g. consider.
-
-    ```
-    @set_syntax_version v"1.13"
-    module ChangeSyntax
-        @set_syntax_version v"1.14"
-        expr1 # Parsed with syntax version 1.13
-     # The call itself is parsed with syntax version 1.13, but the included code is parsed with syntax version 1.14
-        include_string(ChangeSyntax, "expr2")
-        expr3 # Parsed with syntax version 1.13
-    end
-    ```
-
-    For this reason, the Project.toml mechanism is strongly preferred for packages.
-    However, this macro may be useful for scripts or the REPL.
-
-!!! warning
-    This interface is experimental and subject to change or removal without notice.
-"""
-macro set_syntax_version(ver)
-    Expr(:call, Base.set_syntax_version, __module__, esc(ver))
-end
-
-"""
-    Base.Experimental.@VERSION ver
-
-This macro provides access to parser (and possibly in the future other frontend component) language version
-information. In particular, `(@VERSION).syntax` provides the syntax version used to parse the location where the macro is invoked.
-
-!!! compat "Julia 1.14"
-    This macro was added in Julia 1.14.
-
-!!! note
-    Calls to this macro have special handling in the parser and the name `@VERSION` is mandatory. At this time, other macros do not
-    have access to source syntax version information.
-"""
-function var"@VERSION"(__source__::Union{LineNumberNode, Core.MacroSource}, __module__::Module)
-    # This macro has special handling in the parser, which puts the current syntax
-    # version into __source__.
-    if isa(__source__, LineNumberNode)
-        return :((; syntax = v"1.13", runtime = VERSION))
-    else
-        return :((; syntax = $(__source__.syntax_ver), runtime = VERSION))
-    end
 end
 
 """
