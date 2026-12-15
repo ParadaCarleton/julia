@@ -139,6 +139,45 @@ static int is_skip_filename(const char *filename) JL_NOTSAFEPOINT
     return 0;
 }
 
+// the tracked path as given, made absolute: files loaded through its symlinks match it
+JL_DLLEXPORT const char *jl_tracked_path_unresolved = NULL;
+
+#ifdef _OS_WINDOWS_
+#include <limits.h>
+// whether `path` starts with the first `tlen` bytes of `tracked` and then ends or holds a separator,
+// ignoring case as NTFS does (ordinal, on UTF-16)
+static int path_has_prefix(const char *path, const char *tracked, size_t tlen) JL_NOTSAFEPOINT
+{
+    // a path that does not convert to UTF-16 matches nothing
+    int wpath_size = MultiByteToWideChar(CP_UTF8, 0, path, -1, NULL, 0); // counts the terminator
+    if (tlen > INT_MAX || wpath_size <= 0)
+        return 0;
+    int wlen = wpath_size - 1;
+    int wtlen = MultiByteToWideChar(CP_UTF8, 0, tracked, (int)tlen, NULL, 0);
+    if (wtlen == 0 || wlen < wtlen)
+        return 0;
+    wchar_t *wpath = (wchar_t*)malloc_s(wpath_size * sizeof(wchar_t));
+    wchar_t *wtracked = (wchar_t*)malloc_s(wtlen * sizeof(wchar_t));
+    int same = 0;
+    if (MultiByteToWideChar(CP_UTF8, 0, path, -1, wpath, wpath_size) == wpath_size &&
+        MultiByteToWideChar(CP_UTF8, 0, tracked, (int)tlen, wtracked, wtlen) == wtlen) {
+        same = CompareStringOrdinal(wpath, wtlen, wtracked, wtlen, TRUE) == CSTR_EQUAL &&
+               (wlen == wtlen || wpath[wtlen] == L'/' || wpath[wtlen] == L'\\');
+    }
+    free(wpath);
+    free(wtracked);
+    return same;
+}
+#else
+static int path_has_prefix(const char *path, const char *tracked, size_t tlen) JL_NOTSAFEPOINT
+{
+    if (strncmp(path, tracked, tlen) != 0)
+        return 0;
+    char next = path[tlen];
+    return next == '\0' || next == '/' || next == PATHSEPSTRING[0];
+}
+#endif
+
 JL_DLLEXPORT int jl_path_is_tracked_by(const char *path, const char *tracked) JL_NOTSAFEPOINT
 {
     if (tracked == NULL || path == NULL)
@@ -150,15 +189,15 @@ JL_DLLEXPORT int jl_path_is_tracked_by(const char *path, const char *tracked) JL
         tlen--;
     if (tlen == 0)
         return jl_isabspath(path); // the filesystem root: every absolute path
-    if (strncmp(path, tracked, tlen) != 0)
-        return 0;
-    char next = path[tlen];
-    return next == '\0' || next == '/' || next == PATHSEPSTRING[0];
+    return path_has_prefix(path, tracked, tlen);
 }
 
+// Paths are compared as loaded, never resolved: a file reached through a symlink pointing
+// into the tracked realpath is missed, since resolving would cost a filesystem call per method.
 JL_DLLEXPORT int jl_path_is_tracked(const char *path) JL_NOTSAFEPOINT
 {
-    return jl_path_is_tracked_by(path, jl_options.tracked_path);
+    return jl_path_is_tracked_by(path, jl_options.tracked_path) ||
+           (jl_tracked_path_unresolved != NULL && jl_path_is_tracked_by(path, jl_tracked_path_unresolved));
 }
 
 JL_DLLEXPORT int jl_coverage_enabled_for(jl_module_t *m, const char *filename) JL_NOTSAFEPOINT

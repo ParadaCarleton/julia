@@ -1565,6 +1565,39 @@ function signature_type(@nospecialize(f), @nospecialize(argtypes))
     return rewrap_unionall(Tuple{ft, u.parameters...}, argtypes)
 end
 
+"""
+    Base.hint_call_signature(sig::Type)
+
+Rewrite a precompile hint `sig` for compatibility. In particular, this rewrites
+Type{} signatures to TypeEgal{} to handle precompile statements emitted by previous
+versions of Julia that lacked `TypeEgal`.
+"""
+function hint_call_signature(@nospecialize(sig::Type))
+    (isa(sig, DataType) && sig.name === Tuple.name) || return sig
+    params = sig.parameters
+    newparams = nothing
+    for i = 1:length(params)
+        p = params[i]
+        if p === Core.TypeofBottom
+            q = Type{Union{}}
+        elseif isTypeEq(p) && !has_free_typevars(p) && type_parameter(p) !== Union{}
+            q = Core.TypeEgal{type_parameter(p)}
+        else
+            continue
+        end
+        if newparams === nothing
+            # copied without a splat: this is reachable from `Base.__init__`, through
+            # `atexit`, so that `--trim` has to resolve every call in it
+            newparams = Vector{Any}(undef, length(params))
+            for j = 1:length(params)
+                newparams[j] = params[j]
+            end
+        end
+        newparams[i] = q
+    end
+    return newparams === nothing ? sig : Tuple{newparams...}
+end
+
 function get_methodtable(m::Method)
     mt = ccall(:jl_method_get_table, Any, (Any,), m)
     if mt === nothing
@@ -1820,7 +1853,7 @@ function _uncompressed_ir(m::Method)
 end
 
 _uncompressed_ir(codeinst::CodeInstance, s::String) =
-    ccall(:jl_uncompress_ir, Ref{CodeInfo}, (Any, Any, Any), codeinst.def.def::Method, codeinst, s)
+    ccall(:jl_uncompress_ir, Ref{CodeInfo}, (Any, Any, Any), get_ci_mi(codeinst).def::Method, codeinst, s)
 
 function get_ci_mi(codeinst::CodeInstance)
     def = codeinst.def
@@ -2015,47 +2048,58 @@ hasintersect(@nospecialize(a), @nospecialize(b)) = typeintersect(a, b) !== Botto
 
 # high-level, more convenient method lookup functions
 
-function visit(f, mt::Core.MethodTable)
-    mt.defs !== nothing && visit(f, mt.defs)
+function visit(f::F, mt::Core.MethodTable) where F
+    defs = mt.defs
+    defs === nothing || visit_typemap(f, defs)
     nothing
 end
-function visit(f, mc::Core.TypeMapLevel)
-    function avisit(f, e::Memory{Any})
-        # slot 1 holds the smallintset index; key/value pairs follow, so values
-        # live on the odd slots starting at 3 (see mtcache layout in src/typemap.c)
-        for i in 3:2:length(e)
-            isassigned(e, i) || continue
-            ei = e[i]
-            if ei isa Memory{Any}
-                for j in 3:2:length(ei)
-                    isassigned(ei, j) || continue
-                    visit(f, ei[j])
-                end
-            else
-                visit(f, ei)
+# a typemap node is either a `TypeMapEntry` list or a `TypeMapLevel`
+function visit_typemap(f::F, @nospecialize(node)) where F
+    if node isa Core.TypeMapEntry
+        visit(f, node)
+    else
+        visit(f, node::Core.TypeMapLevel)
+    end
+    nothing
+end
+function visit_typemap_table(f::F, e::Memory{Any}) where F
+    # slot 1 holds the smallintset index; key/value pairs follow, so values
+    # live on the odd slots starting at 3 (see mtcache layout in src/typemap.c)
+    for i in 3:2:length(e)
+        isassigned(e, i) || continue
+        ei = e[i]
+        if ei isa Memory{Any}
+            for j in 3:2:length(ei)
+                isassigned(ei, j) || continue
+                visit_typemap(f, ei[j])
             end
+        else
+            visit_typemap(f, ei)
         end
     end
-    if mc.targ !== nothing
-        avisit(f, mc.targ::Memory{Any})
-    end
-    if mc.arg1 !== nothing
-        avisit(f, mc.arg1::Memory{Any})
-    end
-    if mc.tname !== nothing
-        avisit(f, mc.tname::Memory{Any})
-    end
-    if mc.name1 !== nothing
-        avisit(f, mc.name1::Memory{Any})
-    end
-    mc.list !== nothing && visit(f, mc.list)
-    mc.any !== nothing && visit(f, mc.any)
     nothing
 end
-function visit(f, d::Core.TypeMapEntry)
-    while d !== nothing
+function visit(f::F, mc::Core.TypeMapLevel) where F
+    targ = mc.targ
+    targ === nothing || visit_typemap_table(f, targ::Memory{Any})
+    arg1 = mc.arg1
+    arg1 === nothing || visit_typemap_table(f, arg1::Memory{Any})
+    tname = mc.tname
+    tname === nothing || visit_typemap_table(f, tname::Memory{Any})
+    name1 = mc.name1
+    name1 === nothing || visit_typemap_table(f, name1::Memory{Any})
+    list = mc.list
+    list === nothing || visit(f, list::Core.TypeMapEntry)
+    any = mc.any
+    any === nothing || visit_typemap(f, any)
+    nothing
+end
+function visit(f::F, d::Core.TypeMapEntry) where F
+    while true
         f(d.func)
-        d = d.next
+        next = d.next
+        next === nothing && break
+        d = next::Core.TypeMapEntry
     end
     nothing
 end
