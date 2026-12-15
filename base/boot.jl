@@ -1320,7 +1320,7 @@ const JULIA_EDITIONS = svec(
     (1, 13),
     (1, 14),
     (1, 15),
-    (1, 25), # TODO: fix JuliaSyntax overflow and make this bigger
+    (65535, 65535)
 )
 const OLDEST_EDITION = (1, 13)
 const FLISP_EDITION = (1, 14)
@@ -1338,13 +1338,6 @@ function get_edition(mod::Module)
     maj = Int(lshr_int(n, 16))
     min = Int(trunc_int(UInt16, n))
     (maj, min)
-end
-
-# Used only by the magic @VERSION macro
-struct MacroSource
-    lno::Any # ::LineNumberNode, but needs to be a pointer
-    syntax_ver::Any # ::VersionNumber =#
-    MacroSource(@nospecialize(lno), @nospecialize(syntax_ver)) = new(lno, syntax_ver)
 end
 
 ccall(:jl_set_istopmod, Cvoid, (Any, Bool), Core, true)
