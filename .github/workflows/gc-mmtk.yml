@@ -17,7 +17,11 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       # bindgen needs libclang; rustup installs the toolchain that src/gc-mmtk/mmtk_julia/rust-toolchain pins
-      - run: sudo apt-get install -y libclang-dev
+      - run: |
+          sudo apt-get update
+          sudo apt-get install -y libclang-21-dev
+          ls /usr/lib/llvm-21/lib/libclang*
+          echo "LIBCLANG_PATH=/usr/lib/llvm-21/lib" >> "$GITHUB_ENV"
       - run: rustup show active-toolchain || rustup toolchain install
         working-directory: src/gc-mmtk/mmtk_julia
       - run: |
