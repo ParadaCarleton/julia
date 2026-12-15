@@ -43,6 +43,8 @@ jobs:
       - uses: actions/checkout@v4
       - run: make -j$(nproc) FORCE_ASSERTIONS=1 > build.log 2>&1 || { tail -60 build.log; exit 1; }
       - run: |
+          # a mutant that aborts is caught, so keep going after a failing command
+          set +e
           status=0
           for mode in 1 2 3 4; do
               JULIA_GC_OLD_PAGES=$mode ./julia --startup-file=no -t 4 contrib/gc_old_pages_tests.jl > tests-mode-$mode.log 2>&1
