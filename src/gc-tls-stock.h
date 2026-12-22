@@ -66,7 +66,7 @@ typedef struct {
     jl_gc_page_stack_t page_metadata_old;
     struct _jl_gc_pagemeta_t *page_metadata_old_tail;
     // number of pages on `page_metadata_old`, per size class
-    size_t page_metadata_old_n[JL_GC_N_MAX_POOLS];
+    _Atomic(size_t) page_metadata_old_n[JL_GC_N_MAX_POOLS];
     // Set when a page on the list needs a scan.
     _Atomic(uint8_t) page_metadata_old_stale;
 } jl_gc_tls_states_t;
