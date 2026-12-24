@@ -1188,7 +1188,23 @@ JL_DLLEXPORT int jl_repl_entrypoint(int argc, char *argv[]) JL_CANSAFEPOINT_ENTE
         jl_gc_safe_enter(jl_current_task->ptls); // park in gc-safe for analyzer, skipping atexit hook
     }
     else {
+        // the image requested by the `--output-*` options is written once the program returns
+        jl_set_compiler_output_pending(jl_generating_output());
         ret = true_main(argc, (char**)new_argv);
+        if (ret == 0 && jl_generating_output()) {
+            jl_task_t *ct = jl_current_task;
+            JL_TRY {
+                jl_write_compiler_output();
+            }
+            JL_CATCH {
+                jl_printf((JL_STREAM*)STDERR_FILENO, "\nERROR: writing the image failed: ");
+                jl_static_show((JL_STREAM*)STDERR_FILENO, jl_current_exception(ct));
+                jl_printf((JL_STREAM*)STDERR_FILENO, "\n");
+                jl_fprint_backtrace(ios_safe_stderr);
+                ret = 1;
+            }
+        }
+        jl_set_compiler_output_pending(0);
         jl_atexit_hook(ret);
     }
     return ret;
@@ -1224,6 +1240,74 @@ static const char *absformat(const char *in) JL_NOTSAFEPOINT
     return out;
 }
 
+static char *abspath(const char *in, int nprefix) JL_NOTSAFEPOINT
+{ // prefix a relative path with the working directory, keeping its symlinks
+  // ignores (copies directly over) nprefix characters at the start of abspath
+    char *out;
+    size_t sz = strlen(in + nprefix) + 1;
+    if (jl_isabspath(in + nprefix)) {
+        out = (char*)malloc_s(sz + nprefix);
+        memcpy(out, in, sz + nprefix);
+    }
+    else {
+        size_t path_size = JL_PATH_MAX;
+        char *path = (char*)malloc_s(JL_PATH_MAX);
+        if (uv_cwd(path, &path_size)) {
+            jl_error("fatal error: unexpected error while retrieving current working directory");
+        }
+        out = (char*)malloc_s(path_size + 1 + sz + nprefix);
+        memcpy(out, in, nprefix);
+        memcpy(out + nprefix, path, path_size);
+        out[nprefix + path_size] = PATHSEPSTRING[0];
+        memcpy(out + nprefix + path_size + 1, in + nprefix, sz);
+        free(path);
+    }
+    return out;
+}
+
+static char *abspath_normalized(const char *in) JL_NOTSAFEPOINT
+{ // an absolute path with `.`, `..` and repeated separators dropped, as `Base.abspath` gives it, keeping symlinks
+#ifdef _OS_WINDOWS_
+    // the system resolves drive-relative, UNC and `\\?\` paths
+    int wlen = MultiByteToWideChar(CP_UTF8, 0, *in ? in : ".", -1, NULL, 0);
+    wchar_t *win = (wchar_t*)malloc_s(wlen * sizeof(wchar_t));
+    MultiByteToWideChar(CP_UTF8, 0, *in ? in : ".", -1, win, wlen);
+    wchar_t *wout = _wfullpath(NULL, win, 0);
+    free(win);
+    if (wout == NULL)
+        jl_errorf("fatal error: could not make path \"%s\" absolute", in);
+    int len = WideCharToMultiByte(CP_UTF8, 0, wout, -1, NULL, 0, NULL, NULL);
+    char *out = (char*)malloc_s(len);
+    WideCharToMultiByte(CP_UTF8, 0, wout, -1, out, len, NULL, NULL);
+    free(wout);
+    return out;
+#else
+    char *path = abspath(in, 0);
+    char *src = path, *out = path + 1; // keep the leading `/`
+    while (*src) {
+        while (*src == '/')
+            src++;
+        const char *component = src;
+        while (*src && *src != '/')
+            src++;
+        size_t n = src - component;
+        if (n == 0 || (n == 1 && component[0] == '.'))
+            continue;
+        if (n == 2 && component[0] == '.' && component[1] == '.') {
+            while (out > path + 1 && *--out != '/')
+                ;
+            continue;
+        }
+        if (out > path + 1)
+            *out++ = '/';
+        memmove(out, component, n);
+        out += n;
+    }
+    *out = '\0';
+    return path;
+#endif
+}
+
 static char *absrealpath(const char *in, int nprefix) JL_NOTSAFEPOINT
 { // compute an absolute realpath location, so that chdir doesn't change the file reference
   // ignores (copies directly over) nprefix characters at the start of abspath
@@ -1239,24 +1323,7 @@ static char *absrealpath(const char *in, int nprefix) JL_NOTSAFEPOINT
     }
     else {
         uv_fs_req_cleanup(&req);
-        size_t sz = strlen(in + nprefix) + 1;
-        if (jl_isabspath(in + nprefix)) {
-            out = (char*)malloc_s(sz + nprefix);
-            memcpy(out, in, sz + nprefix);
-        }
-        else {
-            size_t path_size = JL_PATH_MAX;
-            char *path = (char*)malloc_s(JL_PATH_MAX);
-            if (uv_cwd(path, &path_size)) {
-                jl_error("fatal error: unexpected error while retrieving current working directory");
-            }
-            out = (char*)malloc_s(path_size + 1 + sz + nprefix);
-            memcpy(out, in, nprefix);
-            memcpy(out + nprefix, path, path_size);
-            out[nprefix + path_size] = PATHSEPSTRING[0];
-            memcpy(out + nprefix + path_size + 1, in + nprefix, sz);
-            free(path);
-        }
+        out = abspath(in, nprefix);
     }
     return out;
 }
@@ -1337,8 +1404,25 @@ static void jl_resolve_sysimg_location(JL_IMAGE_SEARCH rel, const char* julia_bi
         jl_options.machine_file = absrealpath(jl_options.machine_file, 0);
     if (jl_options.output_code_coverage)
         jl_options.output_code_coverage = absformat(jl_options.output_code_coverage);
-    if (jl_options.tracked_path)
+    if (jl_options.tracked_path) {
+        char *unresolved = abspath_normalized(jl_options.tracked_path);
         jl_options.tracked_path = absrealpath(jl_options.tracked_path, 0);
+        // dropping `..` lexically after a symlink names another directory (`Link/..` is not
+        // the parent of Link's target); keep the spelling only if it is the same directory
+        char *unresolved_real = absrealpath(unresolved, 0);
+        uv_fs_t req;
+        int exists = uv_fs_stat(NULL, &req, unresolved, NULL) == 0;
+        uv_fs_req_cleanup(&req);
+        // an empty `@` has no realpath, so its fallback ends in `/`
+        size_t tracked_len = strlen(jl_options.tracked_path);
+        while (tracked_len > 1 && jl_options.tracked_path[tracked_len - 1] == '/')
+            tracked_len--;
+        if (!exists || (strlen(unresolved_real) == tracked_len && strncmp(unresolved_real, jl_options.tracked_path, tracked_len) == 0))
+            jl_tracked_path_unresolved = unresolved;
+        else
+            free(unresolved);
+        free(unresolved_real);
+    }
 
     const char **cmdp = jl_options.cmds;
     if (cmdp) {
