@@ -5,9 +5,9 @@ New language features
 ---------------------
 
 * It is now possible to control which version of the Julia syntax will be used to parse a package by setting the
-  `compat.julia` or `syntax.julia_version` key in Project.toml. This feature is similar to the notion of "editions"
+  `compat.julia` or `julia.edition` key in Project.toml. This feature is similar to the notion of "editions"
   in other language ecosystems and will allow non-breaking evolution of Julia syntax in future versions.
-  See the "Editions" section in the code loading documentation ([#60018]).
+  See the "Editions" page of the manual ([#60018]).
 * `ᵅ` (U+U+1D45), `ᵋ` (U+1D4B), `ᶲ` (U+1DB2), `˱` (U+02F1), `˲` (U+02F2), and `ₔ` (U+2094) can now also be used as
   operator suffixes, accessible as `\^alpha`, `\^epsilon`, `\^ltphi`, `\_<`, `\_>`, and `\_schwa` at the REPL
   ([#60285]).
@@ -58,11 +58,23 @@ Language changes
   of structs follow the new size: `unsafe_store!` through a `Ptr{Int24}` now writes 4 bytes.
   Such types now report `Base.datatype_haspadding`; the trailing padding is not part of the
   value and does not affect `===` or `objectid` ([#61361]).
+* On Windows, code loading now requires the names of project, manifest and source files to have
+  the same case as the name that is looked up, also when the name does not fit the 8.3 format
+  (more than 8 characters before the extension, or more than 3 in it). A file `project.toml` is
+  no longer found as `Project.toml`, and a file `mylongpackage.jl` no longer as the entry point of
+  `MyLongPackage`. Shorter names were already checked this way, as are all names on macOS.
 * `Slices` exposes `dataids` of its parent array to properly identify aliasing in broadcasting ([#49182]).
+* Redefining a constant (including a module or a type) with a different value during incremental
+  precompilation is an error, as is overwriting a method; the package is then not precompiled. Such
+  a redefinition is usually caused by `include`ing a file twice. Explicitly deleting the binding
+  with `Base.delete_binding` before defining it again remains permitted ([#65562]).
 
 Compiler/Runtime improvements
 -----------------------------
 
+* Syntax lowering is now done by JuliaLowering, a new implementation written in Julia, instead of the
+  previous flisp-based implementation. Set the environment variable `JULIA_USE_FLISP_LOWERING=1` to use
+  the old implementation ([#63890]).
 * Type inference now refines field types through conditional checks and call signatures.
   For example, after `if !isnothing(x.field)`, inference knows `x.field` is not `nothing` within the branch.
   Similarly, after a call like `func(x.field)` where `func(::Int)` is the only matching method, inference
@@ -114,10 +126,17 @@ Compiler/Runtime improvements
   `Core.isdefinedglobal_partition` or `Core.depwarn_binding` builtin function. This does not change the
   meaning of the program, but packages that inspect optimized IR (e.g. from `code_typed`) will encounter
   these new forms. See the "Lowered form" section of the developer documentation for their semantics ([#62452]).
+* On macOS, Julia now maps package images directly to speed up package loading.
+  Julia's backtraces and profiler still work by default. To see package code in
+  LLDB, Instruments or macOS crash reports, set `JULIA_PKGIMAGE_DLOPEN=1` before
+  starting Julia ([#65219]).
 * After a sweep, Julia's default garbage collector now lets any thread reuse the free cells of
   pages that still hold live objects, instead of only the thread that allocated the page. This
   reduces the memory footprint of workloads that allocate many small objects on many threads and
   keep few of them, such as a language server that runs type inference repeatedly ([#63512]).
+* Julia now starts much faster when loading a system image, even when it is very large, and many
+  pages of the image can be shared between processes, reducing memory consumption on machines
+  running many instances of Julia ([#64840]).
 
 Command-line option changes
 ---------------------------
@@ -127,6 +146,8 @@ Command-line option changes
   directory tree. For example, `@/src/Foo` tracks `/src/Foo/x.jl`, but not `/src/Foobar/x.jl`. Specifying the
   filesystem root as `@/` tracks every absolute path. `Base.is_file_tracked` now returns `false` when Julia was
   not started with either `@<path>` option ([#62514]).
+* The experimental `--trim` option has been removed. Existing trim support is still available
+  via the new `Compiler.collect_and_infer_code` and `Compiler.write_image!` APIs and via JuliaC.jl
 
 Multi-threading changes
 -----------------------
@@ -167,9 +188,15 @@ Build system changes
   Build with `make checkbounds-pkgimages` to create a companion archive, or set
   `JULIA_CHECK_BOUNDS_PKGIMAGES=1` to bundle them ([#60054]).
 
+* `make install` now makes standard library files read-only, like the sources of `Base`
+  and the files of installed packages.
 * `base/userimg.jl` is no longer supported, and the build now fails if it exists. To build a
   system image with additional code, use PackageCompiler.jl, or run a script on top of an existing
   system image with `julia --sysimage <image> --output-o <file> <script>`.
+* The build system now produces a split image (introduced in [#61649]) by default.  Binary
+  distributions of Julia now contain both `lib/julia/sys.{so,dll,dylib}` and its heap image, the
+  same name with `.ji` appended, which must be kept in the same directory.  Putting `SPLIT_SYSIMAGE=0` in `Make.user` returns to
+  the old behavior ([#64840]).
 
 New library functions
 ---------------------
@@ -340,7 +367,7 @@ Standard library changes
 * Manifests now record an `environment_id` (the project `uuid`, or a generated UUID kept from then on) and,
   when the project has a `name`, an `environment_name`. Julia mixes the id into precompile cache file names
   ([#63268]). Writing them bumps the manifest format to `"2.2"` ([Pkg.jl#4824](https://github.com/JuliaLang/Pkg.jl/pull/4824)).
-* A project's `syntax.julia_version` is recorded in the manifest ([Pkg.jl#4520](https://github.com/JuliaLang/Pkg.jl/pull/4520)).
+* A project's `julia.edition` is recorded in the manifest ([Pkg.jl#4520](https://github.com/JuliaLang/Pkg.jl/pull/4520)).
 
 ##### Precompilation
 
@@ -382,6 +409,11 @@ See the [Pkg changelog](https://github.com/JuliaLang/Pkg.jl/blob/master/CHANGELO
   session per package ([#63185]).
 * When listing completions for a module-qualified name such as `Base.Iterators.<TAB><TAB>`, public
   names are now shown first, followed by non-public names under an `Internal:` header ([#22969], [#63601]).
+* A stack trace shown at the REPL prompt now hides the frames of Julia's own code — Base,
+  the stdlibs and installed packages — collapsing each run of them to a line naming the
+  modules they came from. The frames a user wrote are kept, as is the frame each run of
+  them called into. `show(err)` still gives the complete trace, and the
+  `JULIA_STACKTRACE_ABBREVIATED` environment variable decides for every trace when set.
 
 #### Sockets
 

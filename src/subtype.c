@@ -108,6 +108,7 @@ typedef struct jl_varbinding_t {
     // 1 - var.ub = ub; return var
     // 2 - var.lb = lb; return ub
     int8_t constraintkind;
+    int8_t constraint_used; // `constraintkind` decided how this variable was intersected
     int8_t intvalued; // intvalued: must be integer-valued; i.e. occurs as N in Vararg{_,N}
     int8_t limited;
     int8_t intersected; // whether this variable has been intersected
@@ -1178,10 +1179,16 @@ static void record_var_occurrence(jl_varbinding_t *vb, jl_stenv_t *e, jl_param_p
         // saturate counters at 2; we don't need values bigger than that
         if (vb->occurs < 2)
             vb->occurs++;
-        if (param == PARAM_INVARIANT && e->invdepth > vb->depth0 && vb->occurs_inv < 2)
-            vb->occurs_inv++;
-        else if (param == PARAM_COVARIANT && vb->occurs_cov < 2)
-            vb->occurs_cov++;
+        if (param == PARAM_INVARIANT && e->invdepth > vb->depth0) {
+            if (vb->occurs_inv < 2)
+                vb->occurs_inv++;
+        }
+        else if (param != PARAM_NONE) {
+            // an invariant position no deeper than the var's binder is
+            // covariant for the var (`Ref{Tuple{T,T} where T}`)
+            if (vb->occurs_cov < 2)
+                vb->occurs_cov++;
+        }
         // Always set `max_offset` to `-1` during the 1st round intersection.
         // Would be recovered in `intersect_varargs`/`subtype_tuple_varargs` if needed.
         if (!vb->intersected)
@@ -3270,12 +3277,14 @@ static int subtype(jl_value_t *x, jl_value_t *y, jl_stenv_t *e, jl_param_pos_t p
                 return 0;
             return subtype((jl_value_t*)jl_type_type, y, e, param);
         }
-        // `Type{Type{T}}` with an unbounded `T` contains every `Type{X}` value
-        // (among others), so a kind contained in `TypeEq` is a subtype
+        // `Type{Type{T}}` with an unbounded existential `T` contains every `Type{X}` value
+        // (among others), so a kind contained in `TypeEq` is a subtype. A free or
+        // forall-bound `T` stands for one type, so `Type{Type{T}}` then holds one value.
         if (jl_is_typeeq(tp0)) {
             jl_value_t *inner = jl_typeeq_T(tp0);
-            if (jl_is_typevar(inner) && ((jl_tvar_t*)inner)->lb == jl_bottom_type &&
-                    ((jl_tvar_t*)inner)->ub == (jl_value_t*)jl_any_type)
+            jl_varbinding_t *vb = jl_is_typevar(inner) ? lookup(e, (jl_tvar_t*)inner) : NULL;
+            if (vb && vb->existential && vb->lb == jl_bottom_type &&
+                    vb->ub == (jl_value_t*)jl_any_type)
                 return subtype(x, (jl_value_t*)jl_typeeq_type, e, param);
         }
         return 0;
@@ -3666,7 +3675,22 @@ static int concrete_min(jl_value_t *t)
     if (jl_is_some_Type(t))
         return 0; // Type{T}/TypeEgal{T} may have the concrete supertype `typeof(T)`, so don't try to handle them here
     if (jl_is_datatype(t)) {
-        return jl_is_concrete_type(t) ? 1 : 2;
+        if (jl_is_concrete_type(t))
+            return 1;
+        if (jl_is_tuple_type(t)) {
+            // covariant, so an element with a concrete supertype may give the tuple one
+            int count = 1;
+            size_t i, np = jl_nparams(t);
+            for (i = 0; i < np; i++) {
+                int n = concrete_min(jl_tparam(t, i));
+                if (n > 1)
+                    return n;
+                if (n == 0)
+                    count = 0;
+            }
+            return count;
+        }
+        return 2;
     }
     if (jl_is_vararg(t))
         return 0;
@@ -4023,10 +4047,8 @@ static int obvious_subtype(jl_value_t *x, jl_value_t *y, jl_value_t *y0, int *su
                     return 1;
                 }
                 jl_value_t *a1u = jl_unwrap_unionall(a1);
-                // only `TypeEgal{T}` (a tag-exact singleton) and `Type{Union{}}`
-                // (`== TypeofBottom`) lie in their `typeof`; other `Type{T}`
-                // elements straddle kinds (#33136) and are left to the full
-                // algorithm below (conservatively marked uncertain)
+                // `typeof(T)` is the one concrete supertype of a `TypeEgal{T}` (a
+                // tag-exact singleton) or `Type{Union{}}` (`== TypeofBottom`) element
                 if (jl_is_typeegal(a1u) ||
                     (jl_is_typeeq(a1u) && jl_typeeq_T(a1u) == jl_bottom_type)) {
                     a1 = jl_typeof(jl_some_Type_T(a1u));
@@ -4034,34 +4056,20 @@ static int obvious_subtype(jl_value_t *x, jl_value_t *y, jl_value_t *y0, int *su
                 for (; i < nparams_expanded_x; i++) {
                     jl_value_t *a = (vx != JL_VARARG_NONE && i >= npx - 1) ? vxt : jl_tparam(x, i);
                     if (i > npy && jl_is_typevar(b) && is_leaf_typevar((jl_tvar_t *)b)) { // i == npy implies a == a1
-                        // diagonal rule: all the later parameters are also constrained to be type-equal to the first
+                        // diagonal rule: a concrete element is the type of the var, so all
+                        // others are subtypes of it; two that are not concrete (`Type{T}`,
+                        // a `Union` of `TypeEgal`s) can share one without being related
                         jl_value_t *a2 = a;
                         jl_value_t *au = jl_unwrap_unionall(a);
                         if (jl_is_typeegal(au) ||
                             (jl_is_typeeq(au) && jl_typeeq_T(au) == jl_bottom_type)) {
-                            // a `TypeEgal{T}` (or `Type{Union{}}`) element lies
-                            // exactly in the concrete typeof(T); see above
                             a2 = jl_typeof(jl_some_Type_T(au));
                         }
                         if (!obviously_egal(a1, a2)) {
-                            if (obvious_subtype(a2, a1, y0, subtype)) {
-                                if (!*subtype)
-                                    return 1;
-                                if (jl_has_free_typevars(a1)) // a1 is actually more constrained that this
-                                    uncertain = 1;
-                            }
-                            else {
-                                uncertain = 1;
-                            }
-                            if (obvious_subtype(a1, a2, y0, subtype)) {
-                                if (!*subtype)
-                                    return 1;
-                                if (jl_has_free_typevars(a2)) // a2 is actually more constrained that this
-                                    uncertain = 1;
-                            }
-                            else {
-                                uncertain = 1;
-                            }
+                            if ((jl_is_concrete_type(a1) && obvious_subtype(a2, a1, y0, subtype) && !*subtype) ||
+                                (jl_is_concrete_type(a2) && obvious_subtype(a1, a2, y0, subtype) && !*subtype))
+                                return 1;
+                            uncertain = 1;
                         }
                     }
                     if (obvious_subtype(a, b, y0, subtype)) {
@@ -4319,6 +4327,8 @@ JL_DLLEXPORT int jl_isa(jl_value_t *x, jl_value_t *t)
         return 1;
     if (jl_is_typeapp(t))
         jl_error("internal error: TypeApp in jl_isa");
+    if (t == (jl_value_t*)jl_anytype_type) // its subtypes are the kinds and `Intersect`
+        return jl_is_type(x) || jl_is_intersecttype(x);
     if (jl_is_type(x)) {
         if (t == (jl_value_t*)jl_type_type)
             return 1;
@@ -4775,6 +4785,7 @@ static jl_value_t *intersect_var(jl_tvar_t *b, jl_value_t *a, jl_stenv_t *e, int
         set_bound(&bb->ub, ub, b, e);
         return (jl_value_t*)b;
     }
+    bb->constraint_used = 1;
     if (bb->constraintkind == 1) {
         if (!jl_is_some_Type(ub) && !jl_is_uniontype(ub) && !jl_is_unionall(ub)) {
             // this branch is a fast path if there are no `Type`s and not needed for correctness
@@ -5365,11 +5376,7 @@ static jl_value_t *intersect_unionall_(jl_value_t *t, jl_unionall_t *u, jl_stenv
     e->vars = vb->prev;
 
     if (res != jl_bottom_type) {
-        if (vb->ub == jl_bottom_type && cov_count(vb)) {
-            // T=Bottom in covariant position
-            res = jl_bottom_type;
-        }
-        else if (jl_has_typevar(vb->lb, u->var)) {
+        if (jl_has_typevar(vb->lb, u->var)) {
             // fail on circular constraints
             res = jl_bottom_type;
         }
@@ -5377,7 +5384,7 @@ static jl_value_t *intersect_unionall_(jl_value_t *t, jl_unionall_t *u, jl_stenv
             JL_GC_PUSH1(&res);
             vb->ub = omit_bad_union(vb->ub, u->var);
             JL_GC_POP();
-            if (vb->ub == jl_bottom_type && vb->ub != vb->lb)
+            if (vb->ub == jl_bottom_type && (cov_count(vb) || vb->ub != vb->lb))
                 res = jl_bottom_type;
         }
     }
@@ -5458,6 +5465,37 @@ static int unionall_always_cov(jl_unionall_t *u, jl_param_pos_t param) JL_NOTSAF
                                 never_occurs_in_inside_ub(u->body, u->var));
 }
 
+// Record what `restore_env` does not reset: whether each variable is concrete,
+// and how many inner variables it has.
+static void snapshot_env_extra(jl_stenv_t *e, int8_t *concrete, size_t *ninner) JL_NOTSAFEPOINT
+{
+    int i = 0;
+    for (jl_varbinding_t *v = e->vars; v != NULL; v = v->prev, i++) {
+        concrete[i] = v->concrete;
+        ninner[i] = v->innervars ? jl_array_nrows(v->innervars) : 0;
+    }
+}
+
+// Whether every variable in `e` has the bounds `se` saved and is otherwise as
+// `snapshot_env_extra` found it.
+static int env_unchanged_since(jl_stenv_t *e, jl_savedenv_t *se, const int8_t *concrete, const size_t *ninner) JL_NOTSAFEPOINT
+{
+    jl_value_t **roots = NULL;
+    if (se->gcframe.nroots == JL_GC_ENCODE_PUSHARGS(1))
+        roots = jl_svec_data((jl_svec_t*)se->roots[0]);
+    else if (se->gcframe.nroots)
+        roots = se->roots;
+    if (roots == NULL)
+        return e->vars == NULL;
+    int i = 0;
+    for (jl_varbinding_t *v = e->vars; v != NULL; v = v->prev, i++) {
+        if (v->lb != roots[3*i] || v->ub != roots[3*i + 1] || (jl_value_t*)v->innervars != roots[3*i + 2] ||
+            v->concrete != concrete[i] || (v->innervars ? jl_array_nrows(v->innervars) : 0) != ninner[i])
+            return 0;
+    }
+    return 1;
+}
+
 static jl_value_t *intersect_unionall(jl_value_t *t, jl_unionall_t *u, jl_stenv_t *e, int8_t R, jl_param_pos_t param) JL_CANSAFEPOINT
 {
     jl_value_t *res = NULL;
@@ -5474,6 +5512,10 @@ static jl_value_t *intersect_unionall(jl_value_t *t, jl_unionall_t *u, jl_stenv_
     vb.prev = e->vars;
     JL_GC_PUSH4(&res, &vb.lb, &vb.ub, &vb.innervars);
     save_env(e, &se, 1);
+    int envlen = current_env_length(e);
+    int8_t *outer_concrete = (int8_t*)alloca(envlen);
+    size_t *outer_ninner = (size_t*)alloca(envlen * sizeof(size_t));
+    snapshot_env_extra(e, outer_concrete, outer_ninner);
     int noinv = !body_occurs_inv;
     if (is_leaf_typevar(u->var) && noinv && unionall_always_cov(u, param))
         vb.constraintkind = 1;
@@ -5493,6 +5535,16 @@ static jl_value_t *intersect_unionall(jl_value_t *t, jl_unionall_t *u, jl_stenv_
         else if (cov_count(&vb) && vb.occurs < 2 && noinv && never_occurs_in_inside_ub(u->body, u->var))
             vb.constraintkind = 1;
         int reintersection = constraint1 != vb.constraintkind || vb.concrete || (vb.occurs_inv == 1 && vb.occurs > 1);
+        // If only `constraintkind` changed but the first pass never consulted it and left
+        // every bound as it found it, the second pass would start from the same state and
+        // repeat the first. Skipping it keeps nested variables from doubling the work each (#65566).
+        if (reintersection && constraint1 != vb.constraintkind && !vb.concrete &&
+            !(vb.occurs_inv == 1 && vb.occurs > 1) && !vb.constraint_used && !vb.intvalued &&
+            vb.max_offset == -1 && vb.innervars == NULL && !vb.pinned && !vb.widened_to_kind &&
+            !vb.lb_certainty && !vb.lb_required && !vb.lb_spell &&
+            vb.lb == u->var->lb && vb.ub == u->var->ub &&
+            env_unchanged_since(e, &se, outer_concrete, outer_ninner))
+            reintersection = 0;
         if (reintersection) {
             if (constraint1 == 1) {
                 vb.lb = vb.var->lb;
