@@ -876,6 +876,16 @@ JL_DLLEXPORT uint64_t jl_cumulative_recompile_time_ns(void)
 }
 
 /**
+ * @brief Get the cumulative bytes allocated by the GC during compilation.
+ *
+ * @return The cumulative number of bytes allocated during compilation.
+ */
+JL_DLLEXPORT uint64_t jl_cumulative_compile_bytes(void)
+{
+    return jl_atomic_load_relaxed(&jl_cumulative_compile_allocd);
+}
+
+/**
  * @brief Enable per-task timing.
  */
 JL_DLLEXPORT void jl_task_metrics_enable(void)
@@ -1188,7 +1198,23 @@ JL_DLLEXPORT int jl_repl_entrypoint(int argc, char *argv[]) JL_CANSAFEPOINT_ENTE
         jl_gc_safe_enter(jl_current_task->ptls); // park in gc-safe for analyzer, skipping atexit hook
     }
     else {
+        // the image requested by the `--output-*` options is written once the program returns
+        jl_set_compiler_output_pending(jl_generating_output());
         ret = true_main(argc, (char**)new_argv);
+        if (ret == 0 && jl_generating_output()) {
+            jl_task_t *ct = jl_current_task;
+            JL_TRY {
+                jl_write_compiler_output();
+            }
+            JL_CATCH {
+                jl_printf((JL_STREAM*)STDERR_FILENO, "\nERROR: writing the image failed: ");
+                jl_static_show((JL_STREAM*)STDERR_FILENO, jl_current_exception(ct));
+                jl_printf((JL_STREAM*)STDERR_FILENO, "\n");
+                jl_fprint_backtrace(ios_safe_stderr);
+                ret = 1;
+            }
+        }
+        jl_set_compiler_output_pending(0);
         jl_atexit_hook(ret);
     }
     return ret;

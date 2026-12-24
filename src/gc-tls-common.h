@@ -23,9 +23,13 @@ typedef struct {
 
     // variable for tracking malloc'd arrays
     small_arraylist_t mallocarrays;
+    // number of large buffers allocated, used to stagger their start
+    size_t large_malloc_count;
 
 #define JL_N_STACK_POOLS 16
     small_arraylist_t free_stacks[JL_N_STACK_POOLS];
+    // smallest length of each free_stacks pool since the last trim
+    size_t free_stacks_lowwater[JL_N_STACK_POOLS];
 } jl_thread_heap_common_t;
 
 typedef struct {
@@ -37,6 +41,8 @@ typedef struct {
     _Atomic(uint64_t) bigalloc;
     _Atomic(int64_t) free_acc;
     _Atomic(uint64_t) alloc_acc;
+    // bytes moved out of `allocd` by GC resets, so `allocd + allocd_flushed` never decreases
+    _Atomic(int64_t) allocd_flushed;
 } jl_thread_gc_num_common_t;
 
 typedef struct {

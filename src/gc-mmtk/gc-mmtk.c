@@ -71,6 +71,7 @@ void jl_gc_init(void) {
 
     arraylist_new(&to_finalize, 0);
     arraylist_new(&finalizer_list_marked, 0);
+    jl_init_shared_free_stacks();
     gc_num.interval = default_collect_interval;
     gc_num.allocd = 0;
     gc_num.max_pause = 0;
@@ -357,7 +358,7 @@ JL_DLLEXPORT void jl_gc_collect(jl_gc_collection_t collection) {
     jl_ptls_t ptls = ct->ptls;
     if (!mmtk_is_collection_enabled()) {
         size_t localbytes = jl_atomic_load_relaxed(&ptls->gc_tls_common.gc_num.allocd) + gc_num.interval;
-        jl_atomic_store_relaxed(&ptls->gc_tls_common.gc_num.allocd, -(int64_t)gc_num.interval);
+        jl_thread_reset_allocd(ptls, -(int64_t)gc_num.interval);
         static_assert(sizeof(_Atomic(uint64_t)) == sizeof(gc_num.deferred_alloc), "");
         jl_atomic_fetch_add_relaxed((_Atomic(uint64_t)*)&gc_num.deferred_alloc, localbytes);
         return;
@@ -532,7 +533,7 @@ void reset_thread_gc_counts(void) JL_NOTSAFEPOINT
         jl_ptls_t ptls = gc_all_tls_states[i];
         if (ptls != NULL) {
             // don't reset `pool_live_bytes` here
-            jl_atomic_store_relaxed(&ptls->gc_tls_common.gc_num.allocd, -(int64_t)gc_num.interval);
+            jl_thread_reset_allocd(ptls, -(int64_t)gc_num.interval);
             jl_atomic_store_relaxed(&ptls->gc_tls_common.gc_num.malloc, 0);
             jl_atomic_store_relaxed(&ptls->gc_tls_common.gc_num.realloc, 0);
             jl_atomic_store_relaxed(&ptls->gc_tls_common.gc_num.poolalloc, 0);
@@ -786,12 +787,12 @@ JL_DLLEXPORT void jl_gc_mmtk_sweep_malloced_memory(void) JL_NOTSAFEPOINT
         void **lst = ptls2->gc_tls_common.heap.mallocarrays.items;
         // filter without preserving order
         while (n < l) {
-            jl_genericmemory_t *m = (jl_genericmemory_t*)((uintptr_t)lst[n] & ~1);
+            jl_genericmemory_t *m = (jl_genericmemory_t*)((uintptr_t)lst[n] & ~(uintptr_t)GC_MALLOCD_FLAGS);
             if (mmtk_is_live_object(m)) {
                 n++;
             }
             else {
-                int isaligned = (uintptr_t)lst[n] & 1;
+                int isaligned = (uintptr_t)lst[n] & GC_MALLOCD_ALIGNED;
                 jl_gc_free_memory(m, isaligned);
                 l--;
                 lst[n] = lst[l];
@@ -920,6 +921,7 @@ JL_DLLEXPORT void jl_gc_mmtk_sweep_stack_pools(void)
 JL_DLLEXPORT void jl_gc_sweep_stack_pools_and_mtarraylist_buffers(jl_ptls_t ptls) JL_NOTSAFEPOINT
 {
     jl_gc_mmtk_sweep_stack_pools();
+    gc_trim_shared_free_stacks();
     sweep_mtarraylist_buffers();
 }
 
@@ -1158,6 +1160,7 @@ JL_DLLEXPORT jl_value_t *jl_gc_small_alloc(jl_ptls_t ptls, int offset, int osize
     assert(jl_atomic_load_relaxed(&ptls->gc_state) == 0);
 
     jl_value_t *val = jl_mmtk_gc_alloc_default(ptls, osize, 16, NULL);
+    jl_set_typeof(val, type);
     maybe_record_alloc_to_profile(val, osize, (jl_datatype_t*)type);
     return val;
 }
@@ -1169,6 +1172,7 @@ JL_DLLEXPORT jl_value_t *jl_gc_big_alloc(jl_ptls_t ptls, size_t sz, jl_value_t *
     assert(jl_atomic_load_relaxed(&ptls->gc_state) == 0);
 
     jl_value_t *val = jl_mmtk_gc_alloc_big(ptls, sz);
+    jl_set_typeof(val, type);
     maybe_record_alloc_to_profile(val, sz, (jl_datatype_t*)type);
     return val;
 }
@@ -1327,6 +1331,12 @@ JL_DLLEXPORT void *jl_gc_managed_malloc(size_t sz)
     // jl_gc_managed_malloc is currently always used for allocating array buffers.
     maybe_record_alloc_to_profile((jl_value_t*)b, sz, (jl_datatype_t*)jl_buff_tag);
     return b;
+}
+
+void *jl_gc_malloc_genericmemory_data(size_t sz, int *flags)
+{
+    *flags = GC_MALLOCD_ALIGNED;
+    return jl_gc_managed_malloc(sz);
 }
 
 void jl_gc_notify_image_load(const char* img_data, size_t len)
