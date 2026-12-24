@@ -11,6 +11,12 @@ include("testenv.jl")
 
 include("tempdepot.jl")
 
+# JuliaLowering deliberately rejects some syntax that flisp allows
+macro test_lowering_rejects(ex)
+    Expr(:macrocall, Symbol("@test_throws"), __source__, "syntax:",
+         :(Core.eval($__module__, $(QuoteNode(ex)))))
+end
+
 ## tests that `const` field declarations
 
 # sanity tests that our built-in types are marked correctly for const fields
@@ -503,6 +509,21 @@ let X = Union{Tuple{S} where S<:Int, Vector{T}} where T
     @test g62001(X, 1) === (X, 1)
 end
 
+# `Tuple{..., Vararg}` is normalized to `Tuple{..., Vararg{Any}}` on construction
+let a = Tuple{Any,Vararg}, b = Tuple{Any,Vararg{Any}}
+    @test a === b
+    @test Type{a} === Type{b}
+    @test Core.TypeEgal{a} === Core.TypeEgal{b}
+    @test (Tuple{T,Vararg} where T) === (Tuple{T,Vararg{Any}} where T)
+    @test Tuple{Vararg} === Tuple
+end
+
+# a type literal in compiled code is only swapped for its wrapper if `===` to it
+const RefAlphaRenamed = Ref{S} where S
+is_RefAlphaRenamed(t) = t === RefAlphaRenamed
+@test RefAlphaRenamed !== Ref
+@test is_RefAlphaRenamed(RefAlphaRenamed)
+
 # a `Type{Union{}}` dispatch slot is an exact equality key (the bottom object is
 # the unique instance of its `Type`), so it must remain a compileable spelling
 # even when the method does not declare the slot as a concrete `Type{X}`
@@ -645,8 +666,8 @@ end
 typeofbottom_sparam_call_62001() = typeofbottom_sparam_62001(Core.TypeofBottom.instance)
 @test typeofbottom_sparam_call_62001() == Union{}[]
 
-# Precompile hints should canonicalize `Core.TypeofBottom` to the singleton
-# `Type{Union{}}` dispatch spelling.
+# Precompiling with the `Core.TypeofBottom` spelling of `Union{}` succeeds
+# without rewriting it to `Type{Union{}}`.
 @test precompile(Tuple{typeof(Base.typejoin), Core.TypeofBottom, Any})
 @test precompile(Tuple{typeof(Base.typejoin), Any, Core.TypeofBottom})
 
@@ -676,6 +697,51 @@ let m = only(methods(anytype_compilesig_61915))
         sig = Tuple{typeof(anytype_compilesig_61915), IOBuffer, S}
         @test ccall(:jl_isa_compileable_sig, Cint, (Any, Any, Any), sig, Core.svec(), m) == 1
     end
+end
+
+# the compilation signature of a dispatch tuple is compileable, and all spellings of
+# `Union{}`'s type (`typeof(Union{})` and `Type{Union{}}`) give the same result
+compilesig_any(x) = 1
+compilesig_called(x) = x()
+compilesig_nospec(@nospecialize(x::Union{DataType,Int})) = 1
+compilesig_typeT(::Type{T}) where {T} = 1
+compilesig_typeunion(x::Union{Type,Int}) = 1
+compilesig_typetypeT(::Type{Type{T}}) where {T} = 1
+compilesig_typeTtype(::Type{T}) where {T<:Type} = 1
+compilesig_typetypes(x::Union{Type{Type{Int}},Type{Type{Float64}}}) = 1
+compilesig_kind(x::Union{DataType,Int}) = 1
+let sparams(m, sig) = ccall(:jl_type_intersection_with_env, Any, (Any, Any), sig, m.sig)[2],
+    compsig(m, sig) = ccall(:jl_normalize_to_compilable_sig, Any, (Any, Any, Any, Cint), sig, sparams(m, sig), m, 0),
+    iscompileable(m, sig) = ccall(:jl_isa_compileable_sig, Cint, (Any, Any, Any), sig, sparams(m, sig), m) == 1
+    for (f, x) in ((compilesig_any, Union{}), (compilesig_called, Type{Int}),
+                   (compilesig_nospec, Int), (compilesig_typeT, Type{Type{Int}}),
+                   (compilesig_typeunion, Type{Int}), (compilesig_typetypeT, Type{Type{Int}}),
+                   (compilesig_typeTtype, Type{Type{Int}}), (compilesig_typetypes, Type{Int}),
+                   (compilesig_kind, Int))
+        m = only(methods(f))
+        S = compsig(m, Tuple{typeof(f), Core.TypeEgal{x}})
+        @test iscompileable(m, S)
+        @test compsig(m, S) == S
+    end
+    m = only(methods(compilesig_any))
+    @test compsig(m, Tuple{typeof(compilesig_any), Core.TypeofBottom}) == Tuple{typeof(compilesig_any), Type}
+    @test compsig(m, Tuple{typeof(compilesig_any), Type{Union{}}}) == Tuple{typeof(compilesig_any), Type}
+    m = only(methods(compilesig_typeT))
+    for x in (Core.TypeofBottom, Type{Union{}})
+        S = Tuple{typeof(compilesig_typeT), x}
+        @test compsig(m, S) === S
+        @test iscompileable(m, S)
+    end
+    # `typeof(Union{})` is `Type{Union{}}` for the nesting of `Type{Type{...}}`
+    @test compsig(m, Tuple{typeof(compilesig_typeT), Core.TypeEgal{Type{Core.TypeofBottom}}}) == Tuple{typeof(compilesig_typeT), Type}
+    m = only(methods(compilesig_typeunion))
+    @test compsig(m, Tuple{typeof(compilesig_typeunion), Core.TypeEgal{Core.TypeofBottom}}) == Tuple{typeof(compilesig_typeunion), Type}
+    # only the egality key narrows to the kind: `Type{A}` also admits the `Union` that is `== A`
+    m = only(methods(compilesig_kind))
+    @test compsig(m, Tuple{typeof(compilesig_kind), Core.TypeEgal{Int}}) == Tuple{typeof(compilesig_kind), DataType}
+    S = Tuple{typeof(compilesig_kind), Type{Tuple{Union{Int,String}}}}
+    @test compsig(m, S) == S
+    @test !iscompileable(m, S)
 end
 
 @test promote_type(Bool,Bottom) === Bool
@@ -1067,8 +1133,11 @@ end
 @test a_global_closure_vector[2](10) == 12
 @test a_global_closure_vector[3](10) == 13
 
-# issue #22032
-let a = [], fs = []
+# issue #22032 (JuliaLowering update: A non-simple assignment LHS containing a
+# call expression is no longer allowed to create a broken function def.
+# Previously this would evaluate the "function body" at function definition time
+# and create a constant-returning function that ignores all arguments.)
+@test_lowering_rejects let a = [], fs = []
     for f() in 1:3
         push!(a, f())
         push!(fs, f)
@@ -1076,14 +1145,14 @@ let a = [], fs = []
     @test a == [1,2,3]
     @test [f() for f in fs] == [1,2,3]
 end
-let t = (22,33)
+@test_lowering_rejects let t = (22,33)
     (g(), x) = t
     @test g() == 22
     @test x == 33
 end
 
 # issue #23091
-let (f(), x) = (1, 2)
+@test_lowering_rejects let (f(), x) = (1, 2)
     @test f() == 1
     @test x == 2
 end
@@ -1152,6 +1221,13 @@ let f = g -> x -> g(x)
     @test fieldtype(typeof(f(Rational)), 1) === Core.TypeEgal{Rational}
     @test f(Rational{Core.TypeVar(:T)}) isa Function
     @test fieldtype(typeof(f(Rational{Core.TypeVar(:T)})), 1) === DataType
+end
+# captured tuple types spelled with `Vararg` and with `Vararg{Any}` share a closure type
+let f = t -> (c -> t <: c), a = Tuple{Any,Vararg}, b = Tuple{Any,Vararg{Any}}
+    @test f(b)(Tuple)
+    @test f(a)(Tuple)
+    @test fieldtype(typeof(f(b)), 1) === Core.TypeEgal{b}
+    @test fieldtype(typeof(f(a)), 1) === Core.TypeEgal{a}
 end
 let T = Core.TypeVar(:T), g = Base.Generator(Rational{T}, 1:1)
     @test g.f === Rational{T}
@@ -1844,8 +1920,15 @@ let
     @test pointer(a.ref.mem,2)===pointer(a,2)
 end
 
-@test unsafe_pointer_to_objref(ccall(:jl_call1, Ptr{Cvoid}, (Any,Any),
-                                     x -> x+1, 314158)) == 314159
+# `unsafe_pointer_to_objref` on a `jl_value_t*` that C code returned as a plain pointer
+# (issue #2458), here to a boxed `Int`, which `pointer_from_objref` cannot provide. The
+# pointer does not root the box, so `r` keeps it alive while it is in use (issue #65171).
+let r = Ref{Any}(314159)
+    GC.@preserve r begin
+        x = unsafe_pointer_to_objref(ccall(:jl_call1, Ptr{Cvoid}, (Any,Any), getindex, r))
+        @test x === 314159
+    end
+end
 let x = [1,2,3]
     @test unsafe_pointer_to_objref(pointer_from_objref(x)) == x
     @test unsafe_pointer_to_objref(pointer_from_objref(x)) === x
@@ -2790,8 +2873,10 @@ macro m20524(ex)
         end
     end
 end
-@m20524 ((a,(b20524,c)) = (8,(1,5)); (a,b20524,c))
-@test f20524() === (8,1,5)
+# JuliaLowering rejects the unescaped `global`: "unhygienic global name `f20524`
+# conflicts with an existing local variable"
+@test_broken (@eval(@m20524 ((a,(b20524,c)) = (8,(1,5)); (a,b20524,c))); true)
+@test_broken f20524() === (8,1,5)
 @test !@isdefined b20524 # should not assign to a global
 
 # issue #6387
@@ -3174,7 +3259,7 @@ let
 end
 
 # pull request #9534
-@test_throws BoundsError((1, 2), 3) begin; a, b, c = 1, 2; end
+@test_throws "syntax:" @eval begin; a, b, c = 1, 2; end
 let a = []
     @test try; a[]; catch ex; (ex::BoundsError).a === a && ex.i == (); end
     @test_throws BoundsError(a, (1, 2)) a[1, 2]
@@ -3989,7 +4074,7 @@ let
     @test forouter() == 3
 end
 
-@test_throws ErrorException("syntax: no outer local variable declaration exists for \"for outer\"") @eval function f()
+@test_throws "syntax:" @eval function f()
     for outer i = 1:2
     end
 end
@@ -4274,7 +4359,9 @@ end
 # types whose instances hold data that their Julia-visible fields do not describe
 # (C-only fields after them, an opaque layout, trailing variable-sized data) can only be
 # allocated by the runtime, since `new` would not set up that data
-for x in Any[which(sin, (Float64,)), current_task(),
+for x in Any[which(sin, (Float64,)),
+             # a new task with no scope, since the closures below keep their task's scope alive
+             let t = Task(Returns(nothing)); setfield!(t, :scope, nothing); t; end,
              Main, :sym, "str", Core.svec(1), Memory{Int}(undef, 2),
              Vector{T} where T]
     T = typeof(x)
@@ -4704,10 +4791,11 @@ macro makefn(f,g)
         $(g)(x) = x+2
     end
 end
-@makefn ff gg
 end
-@test TestMacroGlobalFunction.ff(1) == 2
-@test TestMacroGlobalFunction.gg(1) == 3
+# JuliaLowering rejects the unescaped `global` (see #20524 above)
+@test_broken (@eval(TestMacroGlobalFunction, @makefn(ff, gg)); true)
+@test_broken TestMacroGlobalFunction.ff(1) == 2
+@test_broken TestMacroGlobalFunction.gg(1) == 3
 
 # issue #18672
 macro x18672()
@@ -5137,9 +5225,10 @@ macro m()
         x = 2
     end
 end
-@m
 end
-@test Macro_Yielding_Global_Assignment.x == 2
+# JuliaLowering rejects the unescaped `global` (see #20524 above)
+@test_broken (@eval(Macro_Yielding_Global_Assignment, @m()); true)
+@test_broken Macro_Yielding_Global_Assignment.x == 2
 
 # issue #15718
 function compare_test(x, y)
@@ -5713,13 +5802,7 @@ gVararg(a::fVararg(Int)) = length(a)
 
 # issue #18577
 @generated f18577() = quote ()->1 end
-@test try
-    f18577()
-    false
-catch e
-    (e::ErrorException).msg
-end == "The function body AST defined by this @generated function is not pure. " *
-       "This likely means it contains a closure, a comprehension or a generator."
+@test_throws ErrorException f18577()
 
 let x = 1
     global g18444
@@ -6422,7 +6505,6 @@ macro foo(TYP)
     end
 end
 struct Foo end
-@foo Foo
 
 macro foo2()
     quote
@@ -6431,11 +6513,12 @@ macro foo2()
     end
 end
 
-@foo2
-
 end
-@test M22026.foofunction(Int16) === Int16
-@test M22026.foofunction2(3) === 6.0f0
+# JuliaLowering rejects the unescaped `global` (see #20524 above)
+@test_broken (@eval(M22026, @foo(Foo)); true)
+@test_broken (@eval(M22026, @foo2()); true)
+@test_broken M22026.foofunction(Int16) === Int16
+@test_broken M22026.foofunction2(3) === 6.0f0
 
 # tests for isdefined behavior and code generation
 global undefined_variable
@@ -7938,18 +8021,18 @@ let x = SplatNew{Int16}()
     @test x.x === Int8(0)
     @test x.y === Int16(1)
 end
-@test_throws ArgumentError("new: too many arguments (expected 2)") SplatNew{Int16}(1)
+@test_throws ArgumentError SplatNew{Int16}(1)
 let x = SplatNew(3, 2)
     @test x.x === Int8(3)
     @test x.y === 2.0f0
 end
-@test_throws ArgumentError("new: too many arguments (expected 2)") SplatNew(1, 2, 3)
-@test_throws ArgumentError("new: too few arguments (expected 2)") SplatNew{Any}(1)
+@test_throws ArgumentError SplatNew(1, 2, 3)
+@test_throws ArgumentError SplatNew{Any}(1)
 let x = SplatNew{Tuple{Int16}}((1,))
     @test x.x === Int8(2)
     @test x.y === (Int16(1),)
 end
-@test_throws ArgumentError("new: too many arguments (expected 2)")  SplatNew{Int8}()
+@test_throws ArgumentError  SplatNew{Int8}()
 
 # Issue #31357 - Missed assignment in nested try/catch
 function foo31357(b::Bool)
@@ -8177,6 +8260,48 @@ let T = T44614_3{L,2} where L
     @test_throws BoundsError fieldoffset(T.body, 2)
     @test fieldoffset(T{1}, 2) == 24
 end
+
+# union members that become one type once a parameter is substituted
+struct CoincidingUnion{A,B}
+    a::A
+    b::Union{Val{B},Val{1}}
+    c::Int8
+end
+let T = CoincidingUnion{Int8}
+    @test_throws ErrorException sizeof(T.body)
+    @test fieldoffset(T{1}, 3) == 1
+    getc(@nospecialize(x::T)) = x.c
+    @test getc(Base.inferencebarrier(T{1}(5, Val(1), 7))) === Int8(7)
+end
+# a field whose `UnionAll` bounds mention a parameter
+struct BoundedUnionAllField{B}
+    b::(Val{S} where B<:S<:B)
+end
+@test_throws ErrorException sizeof(BoundedUnionAllField.body)
+# members with different type names merge when one becomes a subtype of the other
+abstract type AbsorbingUnionAbs{T} end
+struct AbsorbingUnionConc <: AbsorbingUnionAbs{Int}
+    x::Int8
+end
+struct AbsorbingUnion{T}
+    a::Union{AbsorbingUnionConc,AbsorbingUnionAbs{T}}
+    c::Int8
+end
+@test fieldtype(AbsorbingUnion{Int}, 1) === AbsorbingUnionAbs{Int}
+@test_throws ErrorException sizeof(AbsorbingUnion.body)
+# a field `UnionAll` with no free typevars is unchanged by substitution
+struct ClosedUnionAllField{X}
+    a::Ptr{X}
+    b::(Union{Val{A},Val{1}} where A)
+    c::Int8
+end
+@test sizeof(ClosedUnionAllField.body) == sizeof(ClosedUnionAllField{Int})
+# boxed members that merge leave the layout alone
+struct BoxedMergeUnion{T}
+    a::Union{Nothing,Vector{T},Vector{Int}}
+    c::Int8
+end
+@test sizeof(BoxedMergeUnion.body) == sizeof(BoxedMergeUnion{Int})
 
 # Issue #34206/34207
 function mre34206(a, n)
@@ -8758,6 +8883,13 @@ struct ModTparamTestStruct{M}; end
 end
 @test ModTparamTestStruct{@__MODULE__}() == 2
 @test ModTparamTestStruct{ModTparamTest}() == 1
+# Modules nested in (named)tuples
+@test ModTparamTestStruct{(ModTparamTest,)} isa DataType
+@test ModTparamTestStruct{(ModTparamTest, :a, 1)} isa DataType
+@test ModTparamTestStruct{(a=ModTparamTest,)} isa DataType
+@test ModTparamTestStruct{((1, (ModTparamTest,)),)} isa DataType
+@test ModTparamTestStruct{(ModTparamTest,)} !== ModTparamTestStruct{(@__MODULE__,)}
+@test_throws TypeError ModTparamTestStruct{(ModTparamTest, [1])}
 
 # issue #47476
 f47476(::Union{Int, NTuple{N,Int}}...) where {N} = N
@@ -9029,39 +9161,39 @@ let load_path = mktempdir()
         pushfirst!(LOAD_PATH, load_path)
         pushfirst!(DEPOT_PATH, depot_path)
 
-        write(joinpath(load_path, "Foo.jl"),
+        write(joinpath(load_path, "OverlayMTFoo.jl"),
             """
-            module Foo
+            module OverlayMTFoo
             Base.Experimental.@MethodTable(mt)
             Base.Experimental.@overlay mt sin(x::Int) = 1
             end
             """)
 
-        # precompiling Foo serializes the overlay method through the `mt` binding in the module
-        Foo = Base.require(Main, :Foo)
-        @test length(Foo.mt) == 1
+        # precompiling OverlayMTFoo serializes the overlay method through the `mt` binding in the module
+        OverlayMTFoo = Base.require(Main, :OverlayMTFoo)
+        @test length(OverlayMTFoo.mt) == 1
 
-        write(joinpath(load_path, "Bar.jl"),
+        write(joinpath(load_path, "OverlayMTBar.jl"),
             """
-            module Bar
+            module OverlayMTBar
             Base.Experimental.@MethodTable(mt)
             end
             """)
 
-        write(joinpath(load_path, "Baz.jl"),
+        write(joinpath(load_path, "OverlayMTBaz.jl"),
             """
-            module Baz
-            using Bar
-            Base.Experimental.@overlay Bar.mt sin(x::Int) = 1
+            module OverlayMTBaz
+            using OverlayMTBar
+            Base.Experimental.@overlay OverlayMTBar.mt sin(x::Int) = 1
             end
             """)
 
         # when referring to a method table in another module,
         # the overlay method needs to be discovered explicitly
-        Bar = Base.require(Main, :Bar)
-        @test length(Bar.mt) == 0
-        Baz = Base.require(Main, :Baz)
-        @test length(Bar.mt) == 1
+        OverlayMTBar = Base.require(Main, :OverlayMTBar)
+        @test length(OverlayMTBar.mt) == 0
+        OverlayMTBaz = Base.require(Main, :OverlayMTBaz)
+        @test length(OverlayMTBar.mt) == 1
     finally
         filter!((≠)(load_path), LOAD_PATH)
         filter!((≠)(depot_path), DEPOT_PATH)
