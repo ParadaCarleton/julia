@@ -4,3 +4,5 @@
 1.14/feature/abbreviated-traces
 1.14/feature/compile-bytes
 1.14/fix/callsig-bailout
+1.14/fix/unbound-sparam-recache
+1.14/fix/structured-broadcasts
