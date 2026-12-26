@@ -76,15 +76,20 @@ let
 end
 
 if Sys.isunix()
+    disable_core_dumps = """
+        struct RLimit
+            cur::Int64
+            max::Int64
+        end
+        const RLIMIT_CORE = 4 # from /usr/include/sys/resource.h
+        result = ccall(:setrlimit, Cint, (Cint, Ref{RLimit}), RLIMIT_CORE, Ref(RLimit(0, 0)))
+        Base.systemerror("setrlimit(RLIMIT_CORE)", result != 0)
+        """
+
     # with the event loop on another thread, thread 0 sleeps in the scheduler
     @testset "SIGQUIT prints task backtraces (io_thread=$io_thread)" for io_thread in (false, true)
         script = """
-            mutable struct RLimit
-                cur::Int64
-                max::Int64
-            end
-            const RLIMIT_CORE = 4 # from /usr/include/sys/resource.h
-            ccall(:setrlimit, Cint, (Cint, Ref{RLimit}), RLIMIT_CORE, Ref(RLimit(0, 0)))
+            $disable_core_dumps
             $(io_thread ? "Base.Experimental.make_io_thread(); sleep(0.1)" : "")
             write(stdout, "r")
             wait()
@@ -112,12 +117,7 @@ if Sys.isunix()
     # issue #50743
     @testset "abort backtrace reaches Julia" begin
         script = """
-            mutable struct RLimit
-                cur::Int64
-                max::Int64
-            end
-            const RLIMIT_CORE = 4 # from /usr/include/sys/resource.h
-            ccall(:setrlimit, Cint, (Cint, Ref{RLimit}), RLIMIT_CORE, Ref(RLimit(0, 0)))
+            $disable_core_dumps
             @noinline abort_from_julia() = ccall(:abort, Cvoid, ())
             abort_from_julia()
         """
@@ -132,12 +132,7 @@ if Sys.isunix()
     @testset "threads that crash together leave a whole report: $crash" for (crash, termsignal) in
             (("unsafe_load(Ptr{Int}(8))", 11), ("ccall(:abort, Cvoid, ())", 6)) # SIGSEGV, SIGABRT
         script = """
-            mutable struct RLimit
-                cur::Int64
-                max::Int64
-            end
-            const RLIMIT_CORE = 4 # from /usr/include/sys/resource.h
-            ccall(:setrlimit, Cint, (Cint, Ref{RLimit}), RLIMIT_CORE, Ref(RLimit(0, 0)))
+            $disable_core_dumps
             const arrived = Threads.Atomic{Int}(0)
             @noinline crash_from_julia() = $crash
             function meet_and_crash()
