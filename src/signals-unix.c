@@ -367,9 +367,12 @@ static void sigdie_claim_report(int sig) JL_NOTSAFEPOINT
     if (jl_atomic_cmpswap(&sigdie_reporter, &reporter, self))
         return;
     if (reporter != self) {
-        uint64_t end = jl_hrtime() + UINT64_C(60000000000);
-        while (jl_hrtime() < end)
-            sleep(1); // other signals can cut a sleep short
+        // Other signals can cut a sleep short, so a clock bounds the wait.
+        struct timespec start, now;
+        if (clock_gettime(CLOCK_MONOTONIC, &start) == 0) {
+            while (clock_gettime(CLOCK_MONOTONIC, &now) == 0 && now.tv_sec - start.tv_sec < 60)
+                sleep(1);
+        }
     }
     // Exit without attempting a second report. The first reporter may be holding a lock.
     signal(sig, SIG_DFL);
@@ -1618,9 +1621,9 @@ static void sigtrap_handler(int sig, siginfo_t *info, void *context) JL_CANSAFEP
     uintptr_t pc = ((ucontext_t*)context)->uc_mcontext->__ss.__pc; // TODO: Do this in linux as well
     uint32_t* code = (uint32_t*)(pc);                              // https://gcc.gnu.org/legacy-ml/gcc-patches/2013-11/msg02228.html
     if (*code == 0xd4200020) { // brk #0x1 which is what LLVM defines as trap
+        // report this as an "unreachable reached" error message
+        sigdie_handler(SIGILL, info, context);
         signal(sig, SIG_DFL);
-        sig = SIGILL; // redefine this as an "unreachable reached" error message
-        sigdie_handler(sig, info, context);
     }
 }
 #endif

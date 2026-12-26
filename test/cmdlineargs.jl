@@ -157,6 +157,7 @@ if Sys.isunix()
                 Threads.atomic_add!(arrived, 1)
                 while arrived[] < Threads.nthreads()
                     ccall(:jl_cpu_pause, Cvoid, ())
+                    GC.safepoint()
                 end
                 crash_from_julia()
             end
