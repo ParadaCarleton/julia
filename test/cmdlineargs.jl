@@ -128,6 +128,40 @@ if Sys.isunix()
         @test Base.process_signaled(p) && p.termsignal == 6 # SIGABRT
         @test occursin("abort_from_julia at none:", err_s)
     end
+
+    @testset "threads that crash together leave a whole report: $crash" for (crash, termsignal) in
+            (("unsafe_load(Ptr{Int}(8))", 11), ("ccall(:abort, Cvoid, ())", 6)) # SIGSEGV, SIGABRT
+        script = """
+            mutable struct RLimit
+                cur::Int64
+                max::Int64
+            end
+            const RLIMIT_CORE = 4 # from /usr/include/sys/resource.h
+            ccall(:setrlimit, Cint, (Cint, Ref{RLimit}), RLIMIT_CORE, Ref(RLimit(0, 0)))
+            const arrived = Threads.Atomic{Int}(0)
+            @noinline crash_from_julia() = $crash
+            function meet_and_crash()
+                Threads.atomic_add!(arrived, 1)
+                while arrived[] < Threads.nthreads()
+                    ccall(:jl_cpu_pause, Cvoid, ())
+                end
+                crash_from_julia()
+            end
+            Threads.@threads :static for _ in 1:Threads.nthreads()
+                meet_and_crash()
+            end
+        """
+        exename = `$(Base.julia_cmd()) --startup-file=no --color=no --compile=yes -g1 --threads=4,0`
+        for _ in 1:5
+            errp = PipeBuffer()
+            p = run(pipeline(ignorestatus(`$exename -e $script`), stderr=errp))
+            err_s = read(errp, String)
+            @test Base.process_signaled(p) && p.termsignal == termsignal
+            @test count("in expression starting at", err_s) == 1
+            @test occursin("crash_from_julia at none:", err_s)
+            @test occursin("meet_and_crash at none:", err_s)
+        end
+    end
 end
 
 @testset "julia_cmd" begin
