@@ -217,23 +217,21 @@ function llvmcall_shared_definition(x::Int32)
 end
 @test llvmcall_shared_definition(Int32(7)) === (imported = Int32(8), provided = Int32(8))
 
-# A definition in the IR module may have the name that codegen gives to a Julia function in the
-# same module, as when the IR was itself generated from Julia code
-@noinline llvmcall_namesake(x::Int) = x + parse(Int, "1")
+# Give the IR helper the name of its own Julia caller in the destination module.
+function llvmcall_namesake end
 for linkage in ("", "internal", "private")
     llvm_int = "i$(Sys.WORD_SIZE)"
-    names = ["julia_llvmcall_namesake_$n" for n in 0:3]
-    definitions = join("define $linkage $llvm_int @$name($llvm_int %x) noinline { ret $llvm_int %x }\n" for name in names)
-    calls = join("%y$n = call $llvm_int @$name($llvm_int %x$n)\n%x$(n + 1) = add $llvm_int %y$n, 0\n" for (n, name) in enumerate(names))
     ir = """
-        $definitions
-        define $llvm_int @entry($llvm_int %x1) {
-            $calls
-            ret $llvm_int %x5
+        define $linkage $llvm_int @julia_llvmcall_namesake_0($llvm_int %x) noinline {
+            %result = add $llvm_int %x, 1
+            ret $llvm_int %result
+        }
+        define $llvm_int @entry($llvm_int %x) {
+            %result = call $llvm_int @julia_llvmcall_namesake_0($llvm_int %x)
+            ret $llvm_int %result
         }"""
-    # `Base.invokelatest` compiles the caller and its callee anew for each linkage
-    caller = @eval x::Int -> (Base.llvmcall(($ir, "entry"), Int, Tuple{Int}, x), llvmcall_namesake(x))
-    @test Base.invokelatest(caller, 7) === (7, 8)
+    @eval llvmcall_namesake(x::Int) = llvmcall(($ir, "entry"), Int, Tuple{Int}, x)
+    @test Base.invokelatest(llvmcall_namesake, 7) === 8
 end
 
 # If this test breaks, you've probably broken Cxx.jl - please check
