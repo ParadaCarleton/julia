@@ -1,0 +1,26 @@
+name: macOS package
+# Package the Intel macOS build of each main-1.14 push, as `Build and test` packages Linux.
+on:
+  push: { branches: [main-1.14] }
+  workflow_dispatch:
+jobs:
+  package:
+    runs-on: macos-15-intel
+    timeout-minutes: 360
+    env:
+      JULIA_CPU_TARGET: 'generic;sandybridge,-xsaveopt,clone_all;haswell,-rdrnd,base(1);x86-64-v4,-rdrnd,base(1)'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+      - run: make -j$(sysctl -n hw.ncpu) JULIA_CPU_TARGET="$JULIA_CPU_TARGET"
+      - run: |
+          ./julia -e 'using InteractiveUtils; versioninfo(); Base.runtests(["core", "gc", "threads"]; ncores=2)'
+      - if: ${{ !cancelled() }}
+        run: make binary-dist JULIA_CPU_TARGET="$JULIA_CPU_TARGET"
+      - if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: julia-${{ github.sha }}-macos-x86_64
+          path: julia-*.tar.gz
+          compression-level: 0
