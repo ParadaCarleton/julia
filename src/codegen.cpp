@@ -11092,17 +11092,26 @@ void emit_llvmcall_modules(jl_codegen_output_t &out)
     if (!out.llvmcall_modules.empty()) {
         auto &M = out.get_module();
         Linker L{M};
-        for (auto &Mod : out.llvmcall_modules) {
+        StringSet<> entry_names;
+        for (const auto &llvmcall : out.llvmcall_modules)
+            entry_names.insert(llvmcall.entry_name);
+        for (auto &[Mod, entry_name] : out.llvmcall_modules) {
             SmallVector<std::string, 1> Exports;
-            for (auto &F : Mod->functions()) {
-                if (F.isDeclaration() || F.hasLocalLinkage())
+            for (auto &symbol : Mod->global_values()) {
+                if (symbol.isDeclaration() || symbol.hasLocalLinkage())
                     continue;
-                // Isolate a conflicting definition before linking. Keep declarations eligible
-                // for resolution against a definition in this module.
-                if (auto *existing = M.getNamedValue(F.getName()); existing && !existing->isDeclaration())
-                    F.setLinkage(GlobalValue::InternalLinkage);
-                else
-                    Exports.push_back(F.getName().str());
+                StringRef name = symbol.getName();
+                if (name != entry_name && entry_names.contains(name)) {
+                    symbol.setLinkage(GlobalValue::InternalLinkage);
+                }
+                else if (isa<Function>(symbol)) {
+                    // A definition can resolve an earlier declaration. Isolate it when the
+                    // destination already has a definition with its name.
+                    if (auto *existing = M.getNamedValue(name); existing && !existing->isDeclaration())
+                        symbol.setLinkage(GlobalValue::InternalLinkage);
+                    else
+                        Exports.push_back(name.str());
+                }
             }
             bool error = L.linkInModule(std::move(Mod));
             assert(!error && "linking llvmcall modules failed");

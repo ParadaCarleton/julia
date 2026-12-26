@@ -234,6 +234,34 @@ for linkage in ("", "internal", "private")
     @test Base.invokelatest(llvmcall_namesake, 7) === 8
 end
 
+# Reserve the generated entry name against symbols in the same or another IR module.
+let llvm_int = "i$(Sys.WORD_SIZE)"
+    same_module = """
+        define $llvm_int @julia_llvmcall_entry_namesake_0u0($llvm_int %x) { ret $llvm_int 99 }
+        define $llvm_int @entry($llvm_int %x) { ret $llvm_int %x }
+        """
+    caller = @eval llvmcall_entry_namesake(x::Int) = llvmcall(($same_module, "entry"), Int, Tuple{Int}, x)
+    @test Base.invokelatest(caller, 7) === 7
+
+    earlier_module = """
+        define $llvm_int @julia_llvmcall_peer_namesake_0u1($llvm_int %x) {
+            %result = add $llvm_int %x, 1
+            ret $llvm_int %result
+        }
+        define $llvm_int @entry($llvm_int %x) {
+            %result = call $llvm_int @julia_llvmcall_peer_namesake_0u1($llvm_int %x)
+            ret $llvm_int %result
+        }
+        """
+    later_ir = "ret $llvm_int %0"
+    caller = @eval function llvmcall_peer_namesake(x::Int)
+        first_call = llvmcall(($earlier_module, "entry"), Int, Tuple{Int}, x)
+        second_call = llvmcall($later_ir, Int, Tuple{Int}, x)
+        return (; first_call, second_call)
+    end
+    @test Base.invokelatest(caller, 7) === (first_call = 8, second_call = 7)
+end
+
 # If this test breaks, you've probably broken Cxx.jl - please check
 module LLVMCallFunctionTest
     using Base: llvmcall
