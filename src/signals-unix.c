@@ -353,9 +353,40 @@ static int is_addr_on_stack(jl_task_t *ct, void *addr) JL_NOTSAFEPOINT
             (char*)addr < (char*)ct->ctx.stkbuf + ct->ctx.bufsz);
 }
 
+// The thread that reports a fatal signal, or 0.
+static _Atomic(uintptr_t) sigdie_reporter = 0;
+
+// Claim the report of a fatal signal for this thread. While the first thread reports, the handlers
+// stay installed and every other thread with a fatal signal waits here: the default action would end
+// the process and cut the report short. The wait has a limit, since the report can need a lock that
+// a waiting thread holds.
+static void sigdie_claim_report(int sig) JL_NOTSAFEPOINT
+{
+    uintptr_t self = (uintptr_t)pthread_self();
+    uintptr_t reporter = 0;
+    if (jl_atomic_cmpswap(&sigdie_reporter, &reporter, self))
+        return;
+    if (reporter != self) {
+        // Other signals can cut a sleep short, so a clock bounds the wait.
+        struct timespec start, now;
+        if (clock_gettime(CLOCK_MONOTONIC, &start) == 0) {
+            while (clock_gettime(CLOCK_MONOTONIC, &now) == 0 && now.tv_sec - start.tv_sec < 60)
+                sleep(1);
+        }
+    }
+    // Exit without attempting a second report. The first reporter may be holding a lock.
+    signal(sig, SIG_DFL);
+    sigset_t signals;
+    sigemptyset(&signals);
+    sigaddset(&signals, sig);
+    pthread_sigmask(SIG_UNBLOCK, &signals, NULL);
+    raise(sig);
+    _exit(128 + sig);
+}
+
 static void sigdie_handler(int sig, siginfo_t *info, void *context) JL_CANSAFEPOINT
 {
-    signal(sig, SIG_DFL);
+    sigdie_claim_report(sig);
     uv_tty_reset_mode();
     if (sig == SIGILL)
         jl_fprint_sigill(ios_safe_stderr, context);
@@ -365,6 +396,7 @@ static void sigdie_handler(int sig, siginfo_t *info, void *context) JL_CANSAFEPO
         jl_safe_fprintf(ios_safe_stderr, "Fault at memory address: %p\n", info->si_addr);
     jl_task_t *ct = jl_get_current_task();
     jl_fprint_critical_error(ios_safe_stderr, sig, info->si_code, jl_to_bt_context(context), ct);
+    signal(sig, SIG_DFL);
     if (ct)
         jl_atomic_store_relaxed(&ct->ptls->safepoint, (size_t*)NULL + 1);
     if (info->si_code == 0 ||
@@ -1589,9 +1621,9 @@ static void sigtrap_handler(int sig, siginfo_t *info, void *context) JL_CANSAFEP
     uintptr_t pc = ((ucontext_t*)context)->uc_mcontext->__ss.__pc; // TODO: Do this in linux as well
     uint32_t* code = (uint32_t*)(pc);                              // https://gcc.gnu.org/legacy-ml/gcc-patches/2013-11/msg02228.html
     if (*code == 0xd4200020) { // brk #0x1 which is what LLVM defines as trap
+        // report this as an "unreachable reached" error message
+        sigdie_handler(SIGILL, info, context);
         signal(sig, SIG_DFL);
-        sig = SIGILL; // redefine this as an "unreachable reached" error message
-        sigdie_handler(sig, info, context);
     }
 }
 #endif
@@ -1654,7 +1686,7 @@ void jl_install_default_signal_handlers(void)
     memset(&act_die, 0, sizeof(struct sigaction));
     sigemptyset(&act_die.sa_mask);
     act_die.sa_sigaction = sigdie_handler; // NOLINT(julia-first-decl-annotations)
-    act_die.sa_flags = SA_SIGINFO | SA_RESETHAND;
+    act_die.sa_flags = SA_SIGINFO; // sigdie_handler restores the default action after its report
     if (sigaction(SIGILL, &act_die, NULL) < 0) {
         jl_errorf("fatal error: sigaction: %s", strerror(errno));
     }

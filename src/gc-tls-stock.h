@@ -61,6 +61,14 @@ typedef struct {
     _Atomic(size_t) gc_sweeps_requested;
     _Atomic(size_t) gc_per_thread_sweep_requested;
     arraylist_t sweep_objs;
+    // Full pages of this thread without young cells, which quick sweeps do not visit
+    // (see `gc_sweep_pool`).
+    jl_gc_page_stack_t page_metadata_old;
+    struct _jl_gc_pagemeta_t *page_metadata_old_tail;
+    // number of pages on `page_metadata_old`, per size class
+    size_t page_metadata_old_n[JL_GC_N_MAX_POOLS];
+    // Set when a page on the list needs a scan.
+    _Atomic(uint8_t) page_metadata_old_stale;
 } jl_gc_tls_states_t;
 
 #ifdef __cplusplus

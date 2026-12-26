@@ -196,6 +196,76 @@ function llvmcall_unnamed_local(x::Int32)
 end
 @test llvmcall_unnamed_local(Int32(7)) === Int32(7)
 
+# Reject an entry that has no definition in its module.
+llvmcall_declared_entry(x::Int32) = llvmcall(("declare i32 @entry(i32)", "entry"), Int32, Tuple{Int32}, x)
+@test_throws "Module IR entry function must be defined" llvmcall_declared_entry(Int32(7))
+
+# Resolve a declaration in an earlier llvmcall module against a later definition.
+function llvmcall_shared_definition(x::Int32)
+    imported = llvmcall(("""
+        declare i32 @llvmcall_shared_helper(i32)
+        define i32 @entry(i32 %x) {
+            %result = call i32 @llvmcall_shared_helper(i32 %x)
+            ret i32 %result
+        }""", "entry"), Int32, Tuple{Int32}, x)
+    provided = llvmcall(("""
+        define i32 @llvmcall_shared_helper(i32 %x) {
+            %result = add i32 %x, 1
+            ret i32 %result
+        }
+        define i32 @entry(i32 %x) {
+            %result = call i32 @llvmcall_shared_helper(i32 %x)
+            ret i32 %result
+        }""", "entry"), Int32, Tuple{Int32}, x)
+    return (; imported, provided)
+end
+@test llvmcall_shared_definition(Int32(7)) === (imported = Int32(8), provided = Int32(8))
+
+# Give the IR helper the name of its own Julia caller in the destination module.
+function llvmcall_namesake end
+for linkage in ("", "internal", "private")
+    llvm_int = "i$(Sys.WORD_SIZE)"
+    namesake_ir = """
+        define $linkage $llvm_int @julia_llvmcall_namesake_0($llvm_int %x) noinline {
+            %result = add $llvm_int %x, 1
+            ret $llvm_int %result
+        }
+        define $llvm_int @entry($llvm_int %x) {
+            %result = call $llvm_int @julia_llvmcall_namesake_0($llvm_int %x)
+            ret $llvm_int %result
+        }"""
+    @eval llvmcall_namesake(x::Int) = llvmcall(($namesake_ir, "entry"), Int, Tuple{Int}, x)
+    @test Base.invokelatest(llvmcall_namesake, 7) === 8
+end
+
+# Reserve the generated entry name against symbols in the same or another IR module.
+let llvm_int = "i$(Sys.WORD_SIZE)"
+    same_module = """
+        define $llvm_int @julia_llvmcall_entry_namesake_0u0($llvm_int %x) { ret $llvm_int 99 }
+        define $llvm_int @entry($llvm_int %x) { ret $llvm_int %x }
+        """
+    caller = @eval llvmcall_entry_namesake(x::Int) = llvmcall(($same_module, "entry"), Int, Tuple{Int}, x)
+    @test Base.invokelatest(caller, 7) === 7
+
+    earlier_module = """
+        define $llvm_int @julia_llvmcall_peer_namesake_0u1($llvm_int %x) {
+            %result = add $llvm_int %x, 1
+            ret $llvm_int %result
+        }
+        define $llvm_int @entry($llvm_int %x) {
+            %result = call $llvm_int @julia_llvmcall_peer_namesake_0u1($llvm_int %x)
+            ret $llvm_int %result
+        }
+        """
+    later_ir = "ret $llvm_int %0"
+    caller = @eval function llvmcall_peer_namesake(x::Int)
+        first_call = llvmcall(($earlier_module, "entry"), Int, Tuple{Int}, x)
+        second_call = llvmcall($later_ir, Int, Tuple{Int}, x)
+        return (; first_call, second_call)
+    end
+    @test Base.invokelatest(caller, 7) === (first_call = 8, second_call = 7)
+end
+
 # If this test breaks, you've probably broken Cxx.jl - please check
 module LLVMCallFunctionTest
     using Base: llvmcall
