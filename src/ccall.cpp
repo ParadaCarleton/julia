@@ -1105,7 +1105,11 @@ static jl_cgval_t emit_llvmcall(jl_codectx_t &ctx, jl_value_t **args, size_t nar
             JL_GC_POP();
             return jl_cgval_t();
         }
-        assert(!f->isDeclaration());
+        if (f->isDeclaration()) {
+            emit_error(ctx, "Module IR entry function must be defined");
+            JL_GC_POP();
+            return jl_cgval_t();
+        }
         ir_name = make_ir_name(Mod.get());
         f->setName(ir_name);
     }

@@ -196,6 +196,10 @@ function llvmcall_unnamed_local(x::Int32)
 end
 @test llvmcall_unnamed_local(Int32(7)) === Int32(7)
 
+# Reject an entry that has no definition in its module.
+llvmcall_declared_entry(x::Int32) = llvmcall(("declare i32 @entry(i32)", "entry"), Int32, Tuple{Int32}, x)
+@test_throws "Module IR entry function must be defined" llvmcall_declared_entry(Int32(7))
+
 # Resolve a declaration in an earlier llvmcall module against a later definition.
 function llvmcall_shared_definition(x::Int32)
     imported = llvmcall(("""
