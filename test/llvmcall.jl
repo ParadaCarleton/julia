@@ -221,14 +221,15 @@ end
 # same module, as when the IR was itself generated from Julia code
 @noinline llvmcall_namesake(x::Int) = x + parse(Int, "1")
 for linkage in ("", "internal", "private")
+    llvm_int = "i$(Sys.WORD_SIZE)"
     names = ["julia_llvmcall_namesake_$n" for n in 0:3]
-    definitions = join("define $linkage i64 @$name(i64 %x) noinline { ret i64 %x }\n" for name in names)
-    calls = join("%y$n = call i64 @$name(i64 %x$n)\n%x$(n + 1) = add i64 %y$n, 0\n" for (n, name) in enumerate(names))
+    definitions = join("define $linkage $llvm_int @$name($llvm_int %x) noinline { ret $llvm_int %x }\n" for name in names)
+    calls = join("%y$n = call $llvm_int @$name($llvm_int %x$n)\n%x$(n + 1) = add $llvm_int %y$n, 0\n" for (n, name) in enumerate(names))
     ir = """
         $definitions
-        define i64 @entry(i64 %x1) {
+        define $llvm_int @entry($llvm_int %x1) {
             $calls
-            ret i64 %x5
+            ret $llvm_int %x5
         }"""
     # `Base.invokelatest` compiles the caller and its callee anew for each linkage
     caller = @eval x::Int -> (Base.llvmcall(($ir, "entry"), Int, Tuple{Int}, x), llvmcall_namesake(x))
