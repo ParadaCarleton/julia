@@ -371,8 +371,14 @@ static void sigdie_claim_report(int sig) JL_NOTSAFEPOINT
         while (jl_hrtime() < end)
             sleep(1); // other signals can cut a sleep short
     }
-    // The report itself failed or hung: let the next fault end the process.
+    // Exit without attempting a second report. The first reporter may be holding a lock.
     signal(sig, SIG_DFL);
+    sigset_t signals;
+    sigemptyset(&signals);
+    sigaddset(&signals, sig);
+    pthread_sigmask(SIG_UNBLOCK, &signals, NULL);
+    raise(sig);
+    _exit(128 + sig);
 }
 
 static void sigdie_handler(int sig, siginfo_t *info, void *context) JL_CANSAFEPOINT

@@ -129,6 +129,24 @@ if Sys.isunix()
         @test occursin("abort_from_julia at none:", err_s)
     end
 
+    @testset "a recursive fatal signal skips reporting" begin
+        script = """
+            $disable_core_dumps
+            function abort_with_invalid_report_filename()
+                unsafe_store!(cglobal(:jl_filename, Ptr{UInt8}), Ptr{UInt8}(8), :monotonic)
+                ccall(:abort, Cvoid, ())
+            end
+            abort_with_invalid_report_filename()
+        """
+        exename = `$(Base.julia_cmd()) --startup-file=no --color=no --threads=1,0`
+        errp = PipeBuffer()
+        p = run(pipeline(ignorestatus(`$exename -e $script`), stderr=errp))
+        err_s = read(errp, String)
+        @test Base.process_signaled(p) && p.termsignal == 11 # SIGSEGV
+        @test occursin(r"\bsignal 6\b", err_s) # SIGABRT
+        @test !occursin(r"\bsignal 11\b|Fault at memory address", err_s)
+    end
+
     @testset "threads that crash together leave a whole report: $crash" for (crash, termsignal) in
             (("unsafe_load(Ptr{Int}(8))", 11), ("ccall(:abort, Cvoid, ())", 6)) # SIGSEGV, SIGABRT
         script = """
