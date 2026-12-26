@@ -11087,7 +11087,7 @@ void emit_always_inline(jl_codegen_output_t &out,
 // module at once.
 void emit_llvmcall_modules(jl_codegen_output_t &out)
 {
-    // link the dependent llvmcall modules, but switch their function's linkage to internal
+    // link the dependent llvmcall modules, but switch their entry's linkage to internal
     // so that they don't conflict when they show up in the execution engine.
     if (!out.llvmcall_modules.empty()) {
         auto &M = out.get_module();
@@ -11095,13 +11095,13 @@ void emit_llvmcall_modules(jl_codegen_output_t &out)
         for (auto &Mod : out.llvmcall_modules) {
             SmallVector<std::string, 1> Exports;
             for (const auto &F : Mod->functions())
-                if (!F.isDeclaration())
+                if (!F.isDeclaration() && !F.hasLocalLinkage())
                     Exports.push_back(F.getName().str());
             bool error = L.linkInModule(std::move(Mod));
             assert(!error && "linking llvmcall modules failed");
             (void)error;
-            // local definitions may be gone (the linker drops those that nothing
-            // references) or unnamed, and those are internal already
+            // `emit_llvmcall` made every other definition local. The linker renames a local
+            // definition whose name is taken, so a lookup of its name can find a function of `M`.
             for (auto FN : Exports)
                 if (Function *F = M.getFunction(FN))
                     F->setLinkage(GlobalVariable::InternalLinkage);

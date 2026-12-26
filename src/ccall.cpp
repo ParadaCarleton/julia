@@ -1211,6 +1211,11 @@ static jl_cgval_t emit_llvmcall(jl_codectx_t &ctx, jl_value_t **args, size_t nar
         return jl_cgval_t();
     }
     def->setLinkage(GlobalVariable::LinkOnceODRLinkage);
+    // Only the entry, whose name is unique, is found by name. A name that the user's module gives to
+    // another function may also belong to a function of the module that it is linked into.
+    for (Function &F : Mod->functions())
+        if (&F != def && !F.isDeclaration() && !F.hasLocalLinkage())
+            F.setLinkage(GlobalVariable::InternalLinkage);
 
     // generate a call
     FunctionType *decl_typ = FunctionType::get(rettype, argtypes, def->isVarArg());

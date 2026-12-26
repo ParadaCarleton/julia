@@ -196,6 +196,24 @@ function llvmcall_unnamed_local(x::Int32)
 end
 @test llvmcall_unnamed_local(Int32(7)) === Int32(7)
 
+# A definition in the IR module may have the name that codegen gives to a Julia function in the
+# same module, as when the IR was itself generated from Julia code
+@noinline llvmcall_namesake(x::Int) = x + parse(Int, "1")
+for linkage in ("", "internal", "private")
+    names = ["julia_llvmcall_namesake_$n" for n in 0:3]
+    definitions = join("define $linkage i64 @$name(i64 %x) noinline { ret i64 %x }\n" for name in names)
+    calls = join("%y$n = call i64 @$name(i64 %x$n)\n%x$(n + 1) = add i64 %y$n, 0\n" for (n, name) in enumerate(names))
+    ir = """
+        $definitions
+        define i64 @entry(i64 %x1) {
+            $calls
+            ret i64 %x5
+        }"""
+    # `Base.invokelatest` compiles the caller and its callee anew for each linkage
+    caller = @eval x::Int -> (Base.llvmcall(($ir, "entry"), Int, Tuple{Int}, x), llvmcall_namesake(x))
+    @test Base.invokelatest(caller, 7) === (7, 8)
+end
+
 # If this test breaks, you've probably broken Cxx.jl - please check
 module LLVMCallFunctionTest
     using Base: llvmcall
