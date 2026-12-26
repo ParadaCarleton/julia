@@ -225,7 +225,7 @@ end
 function llvmcall_namesake end
 for linkage in ("", "internal", "private")
     llvm_int = "i$(Sys.WORD_SIZE)"
-    ir = """
+    namesake_ir = """
         define $linkage $llvm_int @julia_llvmcall_namesake_0($llvm_int %x) noinline {
             %result = add $llvm_int %x, 1
             ret $llvm_int %result
@@ -234,7 +234,7 @@ for linkage in ("", "internal", "private")
             %result = call $llvm_int @julia_llvmcall_namesake_0($llvm_int %x)
             ret $llvm_int %result
         }"""
-    @eval llvmcall_namesake(x::Int) = llvmcall(($ir, "entry"), Int, Tuple{Int}, x)
+    @eval llvmcall_namesake(x::Int) = llvmcall(($namesake_ir, "entry"), Int, Tuple{Int}, x)
     @test Base.invokelatest(llvmcall_namesake, 7) === 8
 end
 
