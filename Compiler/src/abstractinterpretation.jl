@@ -58,10 +58,12 @@ struct MethodMatchTarget
     edge_idx::Int
 end
 
-struct MethodMatches
-    applicable::Vector{MethodMatchTarget}
-    info::MethodMatchInfo
-    valid_worlds::WorldRange
+# Mutable (with const fields) so that the one allocation is shared wherever they are held as
+# `Union{MethodMatches,UnionSplitMethodMatches}`, instead of being boxed again each time.
+mutable struct MethodMatches
+    const applicable::Vector{MethodMatchTarget}
+    const info::MethodMatchInfo
+    const valid_worlds::WorldRange
 end
 any_ambig(result::MethodLookupResult) = result.ambig
 any_ambig(info::MethodMatchInfo) = any_ambig(info.results)
@@ -70,11 +72,11 @@ fully_covering(info::MethodMatchInfo) = info.fullmatch
 fully_covering(m::MethodMatches) = fully_covering(m.info)
 multiple_methods(m::MethodMatches) = length(m.applicable) > 1
 
-struct UnionSplitMethodMatches
-    applicable::Vector{MethodMatchTarget}
-    applicable_argtypes::Vector{Vector{Any}}
-    info::UnionSplitInfo
-    valid_worlds::WorldRange
+mutable struct UnionSplitMethodMatches
+    const applicable::Vector{MethodMatchTarget}
+    const applicable_argtypes::Vector{Vector{Any}}
+    const info::UnionSplitInfo
+    const valid_worlds::WorldRange
 end
 any_ambig(info::UnionSplitInfo) = any(any_ambig, info.split)
 any_ambig(m::UnionSplitMethodMatches) = any_ambig(m.info)
@@ -90,15 +92,6 @@ function multiple_methods(m::UnionSplitMethodMatches)
         end
     end
     return false
-end
-
-nmatches(info::MethodMatchInfo) = length(info.results)
-function nmatches(info::UnionSplitInfo)
-    n = 0
-    for mminfo in info.split
-        n += nmatches(mminfo)
-    end
-    return n
 end
 
 # intermediate state for computing gfresult
@@ -491,7 +484,7 @@ end
 function from_intermustalias(𝕃ᵢ::AbstractLattice, rt::InterMustAlias, arginfo::ArgInfo, vtypes::Union{VarTable,Nothing}, sv::AbsIntState)
     fargs = arginfo.fargs
     if fargs !== nothing && 1 ≤ rt.slot ≤ length(fargs)
-        arg = ssa_def_slot(fargs[rt.slot], sv)
+        arg = ssa_def_slot(fargs[rt.slot], vtypes, sv)
         if isa(arg, SlotNumber)
             @assert vtypes !== nothing
             argtyp = widenslotwrapper(arginfo.argtypes[rt.slot])
@@ -523,7 +516,7 @@ function from_interconditional(𝕃ᵢ::AbstractLattice, @nospecialize(rt), sv::
         # and intersect all equivalent arguments with it
         argtyp = argtypes[i]
         if alias === nothing
-            arg = ssa_def_slot(fargs[i], sv)
+            arg = ssa_def_slot(fargs[i], vtypes, sv)
             if isa(arg, SlotNumber) && widenslotwrapper(argtyp) isa Type
                 # refine the slot itself
                 old = argtyp
@@ -1288,12 +1281,8 @@ function is_const_prop_profitable_conditional(cnd::Conditional, fargs::Vector{An
 end
 
 function find_constrained_arg(cnd::Conditional, fargs::Vector{Any}, sv::InferenceState)
-    slot = cnd.slot
     for i in 1:length(fargs)
-        arg = ssa_def_slot(fargs[i], sv)
-        if isa(arg, SlotNumber) && slot_id(arg) == slot
-            return i
-        end
+        holds_slot_value(fargs[i], cnd.slot, cnd.ssadef, sv) && return i
     end
     return nothing
 end
@@ -1587,12 +1576,8 @@ struct ForwardableArgtypes
 end
 
 function find_mustalias_target_arg(ma::MustAlias, fargs::Vector{Any}, sv::InferenceState)
-    slot = ma.slot
     for i in 1:length(fargs)
-        arg = ssa_def_slot(fargs[i], sv)
-        if isa(arg, SlotNumber) && slot_id(arg) == slot
-            return i
-        end
+        holds_slot_value(fargs[i], ma.slot, ma.ssadef, sv) && return i
     end
     return nothing
 end
@@ -1643,62 +1628,77 @@ function matching_cache_argtypes(𝕃::AbstractLattice, mi::MethodInstance,
     return pick_const_args!(𝕃, given_argtypes, cache_argtypes)
 end
 
-# This is only for use with `Conditional`.
-# In general, usage of this is wrong.
-function ssa_def_slot(@nospecialize(arg), sv::InferenceState)
+# Call `f(slot, def)` for each slot whose value `arg` may hold, where `def` is the definition
+# of `slot` that the value came from, `typemin(Int)` if that is not known, or `nothing` if
+# `arg` is the slot itself. Stops at the first result of `f` other than `nothing`, and returns it.
+function foreach_slot_source(f::F, @nospecialize(arg), sv::InferenceState) where {F}
+    isa(arg, Argument) && (arg = SlotNumber(arg.n))
+    isa(arg, SlotNumber) && return f(arg, nothing)
+    isa(arg, SSAValue) || return nothing
     code = sv.src.code
-    init = sv.currpc
-    while isa(arg, SSAValue)
-        init = arg.id
-        arg = code[init]
+    init = arg.id
+    while isa(code[init], SSAValue)
+        init = (code[init]::SSAValue).id
     end
-    if isa(arg, Argument)
-        arg = SlotNumber(arg.n)
+    src = code[init]
+    isa(src, Argument) && (src = SlotNumber(src.n))
+    if isa(src, SlotNumber) # %init = x
+        r = f(src, slot_ssadef_before(sv, src, init))
+        r === nothing || return r
     end
-    if arg isa SlotNumber
-        # found this kind of pattern:
-        # %init = SlotNumber(x)
-        # [...]
-        # goto if not isa(%init, T)
-        # now conservatively make sure there isn't potentially another conflicting assignment
-        # to the same slot between the def and usage
-        # we can assume the IR is sorted, since the front-end only creates SSA values in order
-        for i = init:(sv.currpc-1)
-            e = code[i]
-            if isexpr(e, :(=)) && e.args[1] === arg
-                return nothing
-            end
-        end
-    else
-        # there might still be the following kind of pattern (see #45499):
-        # %init = ...
-        # [...]
-        # SlotNumber(x) = %init
-        # [...]
-        # goto if not isa(%init, T)
-        # let's check if there is a slot assigned to the def SSA value but also there isn't
-        # any potentially conflicting assignment to the same slot
-        arg = nothing
-        def = SSAValue(init)
-        for i = (init+1):(sv.currpc-1)
-            e = code[i]
-            if isexpr(e, :(=))
-                lhs = e.args[1]
-                if isa(lhs, SlotNumber)
-                    lhs === arg && return nothing
-                    rhs = e.args[2]
-                    if rhs === def
-                        arg = lhs
-                    end
-                end
+    def = SSAValue(init)
+    for i in sv.ssavalue_uses[init] # x = %init
+        e = code[i]
+        if isexpr(e, :(=)) && e.args[2] === def
+            lhs = e.args[1]
+            if isa(lhs, SlotNumber)
+                r = f(lhs, i)
+                r === nothing || return r
             end
         end
     end
-    return arg
+    return nothing
+end
+
+# Whether `slot` still has the definition `def` at the current statement.
+function slot_has_def(slot::SlotNumber, def::Union{Int,Nothing}, vtypes::Union{VarTable,Nothing},
+                      sv::InferenceState)
+    def === nothing && return true
+    def == typemin(Int) && return false
+    if vtypes === nothing
+        return slot_ssadef_before(sv, slot, sv.currpc) == def
+    end
+    return vtypes[slot_id(slot)].ssadef == def
+end
+
+# Whether `arg` holds the value of slot `slot` from its current definition `ssadef`.
+holds_slot_value(@nospecialize(arg), slot::Int, ssadef::Int, sv::InferenceState) =
+    foreach_slot_source(arg, sv) do s::SlotNumber, def::Union{Int,Nothing}
+        slot_id(s) == slot && (def === nothing || def == ssadef) ? true : nothing
+    end === true
+holds_slot_value(@nospecialize(arg), ::Int, ::Int, ::IRInterpretationState) = false
+
+# A slot whose current value `arg` holds, to attach a `Conditional` or `MustAlias` to.
+ssa_def_slot(@nospecialize(arg), vtypes::Union{VarTable,Nothing}, sv::InferenceState) =
+    foreach_slot_source(arg, sv) do s::SlotNumber, def::Union{Int,Nothing}
+        slot_has_def(s, def, vtypes, sv) ? s : nothing
+    end
+
+# The reaching definition of `slot` just before statement `pc` (see `VarState`).
+function slot_ssadef_before(sv::InferenceState, slot::SlotNumber, pc::Int)
+    bb = block_for_inst(sv.cfg, pc)
+    entry = sv.bb_states[bb]
+    entry === nothing && return typemin(Int)
+    defs = sv.slot_defs[slot_id(slot)]
+    i = searchsortedlast(defs.data, pc - 1, defs.start, defs.stop, Forward)
+    if i ≥ defs.start && defs.data[i] ≥ first(sv.cfg.blocks[bb].stmts)
+        return defs.data[i]
+    end
+    return entry.vartable[slot_id(slot)].ssadef
 end
 
 # No slots in irinterp
-ssa_def_slot(@nospecialize(arg), ::IRInterpretationState) = nothing
+ssa_def_slot(@nospecialize(arg), ::Union{VarTable,Nothing}, ::IRInterpretationState) = nothing
 
 struct AbstractIterationResult
     cti::Vector{Any}
@@ -2087,14 +2087,16 @@ function abstract_apply(interp::AbstractInterpreter, argtypes::Vector{Any}, si::
                     # We can't represent a repeating sequence of the same types,
                     # so tmerge everything together to get one type that represents
                     # everything.
-                    argt = cti[end]
-                    if isvarargtype(argt)
-                        argt = unwrapva(argt)
+                    if !isempty(cti)
+                        argt = cti[end]
+                        if isvarargtype(argt)
+                            argt = unwrapva(argt)
+                        end
+                        for k in 1:(length(cti)-1)
+                            argt = tmerge(argt, cti[k])
+                        end
+                        cti = Any[Vararg{argt}]
                     end
-                    for k in 1:(length(cti)-1)
-                        argt = tmerge(argt, cti[k])
-                    end
-                    cti = Any[Vararg{argt}]
                 end
                 state.all_effects = merge_effects(state.all_effects, ai_effects)
                 if info !== nothing
@@ -2266,12 +2268,10 @@ function abstract_call_builtin(interp::AbstractInterpreter, f::Builtin, (; fargs
                 return newcnd.val::Bool ? tx : ty
             else
                 # try to simulate this as a real conditional (`cnd ? x : y`), so that the penalty for using `ifelse` instead isn't too high
-                a = ssa_def_slot(fargs[3], sv)
-                b = ssa_def_slot(fargs[4], sv)
-                if isa(a, SlotNumber) && cnd.slot == slot_id(a)
+                if holds_slot_value(fargs[3], cnd.slot, cnd.ssadef, sv)
                     tx = (cnd.thentype ⊑ tx ? cnd.thentype : tx ⊓ widenconst(cnd.thentype))
                 end
-                if isa(b, SlotNumber) && cnd.slot == slot_id(b)
+                if holds_slot_value(fargs[4], cnd.slot, cnd.ssadef, sv)
                     ty = (cnd.elsetype ⊑ ty ? cnd.elsetype : ty ⊓ widenconst(cnd.elsetype))
                 end
                 return tx ⊔ ty
@@ -2285,7 +2285,7 @@ function abstract_call_builtin(interp::AbstractInterpreter, f::Builtin, (; fargs
         a3 = argtypes[3]
         if isa(a3, Const)
             if rt !== Bottom && !isalreadyconst(rt)
-                var = ssa_def_slot(fargs[2], sv)
+                var = ssa_def_slot(fargs[2], vtypes, sv)
                 if isa(var, SlotNumber)
                     vartyp = widenslotwrapper(argtypes[2])
                     fldidx = maybe_const_fldidx(vartyp, a3.val)
@@ -2302,7 +2302,7 @@ function abstract_call_builtin(interp::AbstractInterpreter, f::Builtin, (; fargs
         # perform very limited back-propagation of type information for `is` and `isa`
         if f === isa
             # try splitting value argument, based on types
-            a = ssa_def_slot(fargs[2], sv)
+            a = ssa_def_slot(fargs[2], vtypes, sv)
             a2 = argtypes[2]
             a3 = argtypes[3]
             if isa(a, SlotNumber)
@@ -2323,7 +2323,7 @@ function abstract_call_builtin(interp::AbstractInterpreter, f::Builtin, (; fargs
             end
             # try splitting type argument, based on value
             if isdispatchelem(widenconst(a2)) && a3 isa Union && !has_free_typevars(a3) && !isa(rt, Const)
-                b = ssa_def_slot(fargs[3], sv)
+                b = ssa_def_slot(fargs[3], vtypes, sv)
                 if isa(b, SlotNumber)
                     # !(x isa T) implies !(Type{a2} <: T)
                     # TODO: complete splitting, based on which portions of the Union a3 for which isa_tfunc returns Const(true) or Const(false) instead of Bool
@@ -2334,8 +2334,8 @@ function abstract_call_builtin(interp::AbstractInterpreter, f::Builtin, (; fargs
                 end
             end
         elseif f === (===)
-            a = ssa_def_slot(fargs[2], sv)
-            b = ssa_def_slot(fargs[3], sv)
+            a = ssa_def_slot(fargs[2], vtypes, sv)
+            b = ssa_def_slot(fargs[3], vtypes, sv)
             aty = argtypes[2]
             bty = argtypes[3]
             # if doing a comparison to a singleton, consider returning a `Conditional` instead
@@ -2405,7 +2405,7 @@ function abstract_call_builtin(interp::AbstractInterpreter, f::Builtin, (; fargs
                 return Conditional(aty.slot, vtyp.ssadef, thentype, elsetype)
             end
         elseif f === isdefined
-            a = ssa_def_slot(fargs[2], sv)
+            a = ssa_def_slot(fargs[2], vtypes, sv)
             if isa(a, SlotNumber)
                 argtype2 = argtypes[2]
                 if isa(argtype2, Union)
@@ -2994,9 +2994,7 @@ end
 function abstract_call_known(interp::AbstractInterpreter, @nospecialize(f),
         arginfo::ArgInfo, si::StmtInfo, vtypes::Union{VarTable,Nothing},
         sv::AbsIntState, max_methods::Int = get_max_methods(interp, f, sv))
-    (; fargs, argtypes) = arginfo
-    argtypes::Vector{Any} = arginfo.argtypes  # declare type because the closure below captures `argtypes`
-    fargs = arginfo.fargs
+    (; fargs, argtypes) = arginfo # don't reassign `argtypes`: closures below capture it
     la = length(argtypes)
     𝕃ᵢ = typeinf_lattice(interp)
     if isa(f, Builtin)
@@ -3056,7 +3054,7 @@ function abstract_call_known(interp::AbstractInterpreter, @nospecialize(f),
             if f === typeassert
                 # perform very limited back-propagation of invariants after this type assertion
                 if rt !== Bottom && isa(fargs, Vector{Any})
-                    farg2 = ssa_def_slot(fargs[2], sv)
+                    farg2 = ssa_def_slot(fargs[2], vtypes, sv)
                     if farg2 isa SlotNumber
                         refinements = SlotRefinement(farg2, rt)
                     end
@@ -3065,7 +3063,7 @@ function abstract_call_known(interp::AbstractInterpreter, @nospecialize(f),
                 # from there on we know that the struct field will never be undefined,
                 # so we try to encode that information with a `PartialStruct`
                 if rt !== Bottom && isa(fargs, Vector{Any})
-                    farg2 = ssa_def_slot(fargs[2], sv)
+                    farg2 = ssa_def_slot(fargs[2], vtypes, sv)
                     if farg2 isa SlotNumber
                         refined = form_partially_defined_struct(𝕃ᵢ, argtypes[2], argtypes[3])
                         if refined !== nothing
@@ -3110,7 +3108,6 @@ function abstract_call_known(interp::AbstractInterpreter, @nospecialize(f),
     elseif la == 3 && f === Core.:(>:)
         # mark issupertype as an exact alias for issubtype
         # swap T1 and T2 arguments and call <:
-        atype = argtypes_to_type(argtypes)
         let call = abstract_call_gf_by_type(interp, f, ArgInfo(fargs, Any[Const(f), Any, Any]), si, Tuple{typeof(f), Any, Any}, vtypes, sv, max_methods)::Future
             if fargs !== nothing && length(fargs) == 3
                 fargs_reverse = Any[<:, fargs[3], fargs[2]]
@@ -3132,34 +3129,29 @@ function abstract_call_known(interp::AbstractInterpreter, @nospecialize(f),
     if f === TypeVar && !isvarargtype(argtypes[end])
         # Manually look through the definition of TypeVar to
         # make sure to be able to get `PartialTypeVar`s out.
-        2 ≤ la ≤ 4 || return Future{CallMeta}(call, sv, interp) do call, sv, interp
+        2 ≤ la ≤ 4 || return Future{CallMeta}(call, interp, sv) do _, _, _
             return CallMeta(Bottom, Any, EFFECTS_THROWS, NoCallInfo())
         end
-        # make sure generic code is prepared for inlining if needed later
-        let T = Any[Type{TypeVar}, Any, Any, Any]
-            resize!(T, la)
-            atype = Tuple{T...}
-            T[1] = Const(TypeVar)
-            return Future{CallMeta}(call, interp, sv) do call, interp, sv
-                n = argtypes[2]
-                ub_var = Const(Any)
-                lb_var = Const(Union{})
-                if la == 4
-                    ub_var = argtypes[4]
-                    lb_var = argtypes[3]
-                elseif la == 3
-                    ub_var = argtypes[3]
-                end
-                pT = typevar_tfunc(𝕃ᵢ, n, lb_var, ub_var)
-                typevar_argtypes = Any[n, lb_var, ub_var]
-                effects = builtin_effects(𝕃ᵢ, Core._typevar, typevar_argtypes, pT)
-                if effects.nothrow
-                    exct = Union{}
-                else
-                    exct = builtin_exct(𝕃ᵢ, Core._typevar, typevar_argtypes, pT)
-                end
-                return CallMeta(pT, exct, effects, call.info)
+        return Future{CallMeta}(call, interp, sv) do call, interp, sv
+            local effects, exct
+            n = argtypes[2]
+            ub_var = Const(Any)
+            lb_var = Const(Union{})
+            if la == 4
+                ub_var = argtypes[4]
+                lb_var = argtypes[3]
+            elseif la == 3
+                ub_var = argtypes[3]
             end
+            pT = typevar_tfunc(𝕃ᵢ, n, lb_var, ub_var)
+            typevar_argtypes = Any[n, lb_var, ub_var]
+            effects = builtin_effects(𝕃ᵢ, Core._typevar, typevar_argtypes, pT)
+            if effects.nothrow
+                exct = Union{}
+            else
+                exct = builtin_exct(𝕃ᵢ, Core._typevar, typevar_argtypes, pT)
+            end
+            return CallMeta(pT, exct, effects, call.info)
         end
     elseif la == 2 && f === Core.typename
         return Future{CallMeta}(call, interp, sv) do call, interp, sv
@@ -3222,7 +3214,7 @@ function abstract_call_opaque_closure(interp::AbstractInterpreter, closure::Part
             ftt = closure.typ
             rty = (unwrap_unionall(ftt)::DataType).parameters[2]
             rty = rewrap_unionall(rty isa TypeVar ? rty.ub : rty, ftt)
-            if !(rt ⊑ rty && sig ⊑ ocsig_box.contents)
+            if !(rt ⊑ rty && match.spec_types ⊑ ocsig_box.contents)
                 effects = Effects(effects; nothrow=false)
                 exct = exct ⊔ TypeError
             end
@@ -3260,6 +3252,10 @@ function abstract_call_unknown(interp::AbstractInterpreter, @nospecialize(ft),
         if isa(uft, DataType)
             return Future(CallMeta(rewrap_unionall(uft.parameters[2], wft), Any, Effects(), NoCallInfo()))
         end
+        return Future(CallMeta(Any, Any, Effects(), NoCallInfo()))
+    elseif wft !== Union{} && wft <: Core.LazyLibraryCallback && !isconcretetype(wft)
+        # An abstract call of `LazyLibrary` on-load callbacks must be opaque to
+        # inference so that callback code is collected separately in `collectinvokes!`
         return Future(CallMeta(Any, Any, Effects(), NoCallInfo()))
     end
     # non-constant function, but the number of arguments is known and the `f` is not a builtin or intrinsic
@@ -3467,6 +3463,32 @@ function is_field_pointerfree(dt::DataType, fidx::Int)
     return datatype_pointerfree(ft)
 end
 
+# The helpers below loop instead of calling `any` or `all` with a closure, since a closure
+# capturing `dt` would have a different type for each value of `dt` at runtime.
+
+function any_field_pointerfree(dt::DataType, fidxs::UnitRange{Int})
+    for fidx in fidxs
+        is_field_pointerfree(dt, fidx) && return true
+    end
+    return false
+end
+
+# whether each of `vals` is an instance of the type of the corresponding field of `dt`
+function all_isa_fieldtypes(@nospecialize(vals::Tuple), dt::DataType)
+    for i = 1:length(vals)
+        getfield(vals, i) isa fieldtype(dt, i) || return false
+    end
+    return true
+end
+
+# whether each of `fields` is a subtype of the type of the corresponding field of `dt`
+function all_partialorder_fieldtypes(𝕃::AbstractLattice, fields::Vector{Any}, dt::DataType)
+    for i = 1:length(fields)
+        ⊑(𝕃, fields[i], fieldtype(dt, i)) || return false
+    end
+    return true
+end
+
 function abstract_eval_new(interp::AbstractInterpreter, e::Expr, sstate::StatementState,
                            sv::AbsIntState)
     𝕃ᵢ = typeinf_lattice(interp)
@@ -3481,7 +3503,7 @@ function abstract_eval_new(interp::AbstractInterpreter, e::Expr, sstate::Stateme
         fcount = datatype_fieldcount(ut)
         nargs = length(e.args) - 1
         has_any_uninitialized = fcount === nothing || (fcount > nargs &&
-            any(i::Int->is_field_pointerfree(ut, i), (nargs+1):fcount))
+            any_field_pointerfree(ut, (nargs+1):fcount))
         if has_any_uninitialized
             # allocation with undefined field is inconsistent always
             consistent = ALWAYS_FALSE
@@ -3585,19 +3607,16 @@ function abstract_eval_splatnew(interp::AbstractInterpreter, e::Expr, sstate::St
     if length(e.args) == 2 && isconcretedispatch(rt) && !ismutabletype(rt)
         at = abstract_eval_value(interp, e.args[2], sstate, sv)
         n = fieldcount(rt)
-        if (isa(at, Const) && isa(at.val, Tuple) && n == length(at.val::Tuple) &&
-            (let t = rt, at = at
-                all(i::Int -> getfield(at.val::Tuple, i) isa fieldtype(t, i), 1:n)
-            end))
+        if (isa(at, Const) && let atval = at.val
+                isa(atval, Tuple) && n == length(atval) && all_isa_fieldtypes(atval, rt)
+            end)
             nothrow = isexact
             rt = Const(ccall(:jl_new_structt, Any, (Any, Any), rt, at.val))
         elseif at isa PartialStruct
             if ⊑(𝕃ᵢ, at, Tuple) && n > 0
                 fields = at.fields
                 if (n == length(fields) && !isvarargtype(fields[end]) &&
-                    (let t = rt
-                        all(i::Int -> ⊑(𝕃ᵢ, fields[i], fieldtype(t, i)), 1:n)
-                    end))
+                    all_partialorder_fieldtypes(𝕃ᵢ, fields, rt))
                     nothrow = isexact
                     undefs = Union{Nothing,Bool}[false for _ in 1:n]
                     rt = PartialStruct(𝕃ᵢ, rt, undefs, fields)
@@ -3981,9 +4000,13 @@ function abstract_eval_foreigncall(interp::AbstractInterpreter, e::Expr, sstate:
         abstract_eval_value(interp, x, sstate, sv)
     end
     cconv = e.args[5]
-    if isa(cconv, QuoteNode) && (v = cconv.value; isa(v, Tuple{Symbol, UInt16, Bool}))
-        override = decode_effects_override(v[2])
-        effects = override_effects(effects, override)
+    if isa(cconv, QuoteNode)
+        cc = cconv.value
+        cc isa SimpleVector && (cc = cc[3])
+        if isa(cc, Tuple{Symbol, UInt16, Bool})
+            override = decode_effects_override(cc[2])
+            effects = override_effects(effects, override)
+        end
     end
     return RTEffects(t, Any, effects)
 end
@@ -4029,6 +4052,20 @@ function merge_override_effects!(interp::AbstractInterpreter, effects::Effects, 
     effects = override_effects(effects, override)
     set_curr_ssaflag!(sv, flags_for_effects(effects), IR_FLAGS_EFFECTS)
     merge_effects!(interp, sv, effects)
+    return effects
+end
+
+# Resolve a callee's `:noub_if_noinbounds` against the `@inbounds` state of the call at `pc`.
+@inline function adjust_noub_for_inbounds(effects::Effects, sv::InferenceState, pc::Int)
+    if effects.noub === NOUB_IF_NOINBOUNDS
+        if has_flag(sv.ssaflags[pc], IR_FLAG_INBOUNDS)
+            return Effects(effects; noub=ALWAYS_FALSE)
+        elseif !propagate_inbounds(sv)
+            # The callee read our inbounds flag, but unless we propagate inbounds,
+            # we ourselves don't read our parent's inbounds.
+            return Effects(effects; noub=ALWAYS_TRUE)
+        end
+    end
     return effects
 end
 
@@ -4417,15 +4454,7 @@ end
                 end
                 result = result[]
                 (; rt, exct, effects, refinements) = result
-                if effects.noub === NOUB_IF_NOINBOUNDS
-                    if has_curr_ssaflag(frame, IR_FLAG_INBOUNDS)
-                        effects = Effects(effects; noub=ALWAYS_FALSE)
-                    elseif !propagate_inbounds(frame)
-                        # The callee read our inbounds flag, but unless we propagate inbounds,
-                        # we ourselves don't read our parent's inbounds.
-                        effects = Effects(effects; noub=ALWAYS_TRUE)
-                    end
-                end
+                effects = adjust_noub_for_inbounds(effects, frame, frame.currpc)
                 @assert !isa(rt, TypeVar) "unhandled TypeVar"
                 rt = maybe_singleton_const(rt)
                 if !isempty(frame.pclimitations)
@@ -4820,7 +4849,7 @@ function typeinf_local(interp::AbstractInterpreter, frame::InferenceState, nextr
                     @goto branch
                 elseif isa(stmt, GotoIfNot)
                     condx = stmt.cond
-                    condslot = ssa_def_slot(condx, frame)
+                    condslot = ssa_def_slot(condx, currstate, frame)
                     condt = abstract_eval_value(interp, condx, StatementState(currstate, currsaw_latestworld), frame)
                     if condt === Bottom
                         ssavaluetypes[currpc] = Bottom
@@ -5185,10 +5214,11 @@ function condition_object_change(currstate::VarTable, condt::Conditional,
     if then_or_else === :then
         thentype = condt.thentype
         elsetype = Union{}
-    elseif then_or_else === :else
+    else
+        @assert then_or_else === :else
         thentype = Union{}
         elsetype = condt.elsetype
-    else @assert false end
+    end
     newcondt = Conditional(condt.slot, condt.ssadef, thentype, elsetype)
     return StateRefinement(slot_id(condslot), newcondt, vtype.undef)
 end

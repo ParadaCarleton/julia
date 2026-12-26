@@ -152,6 +152,8 @@ namespace jl_intrinsics {
 
     // Annotates a function with attributes suitable for GC allocation
     // functions. Specifically, the return value is marked noalias and nonnull.
+    // N.B.: `allocsize` is illegal here because the returned pointer has an offset
+    // past the type tag.
     static Function *addGCAllocAttributes(Function *target)
     {
         auto FnAttrs = AttrBuilder(target->getContext());
@@ -193,7 +195,6 @@ namespace jl_intrinsics {
                     false),
                 Function::ExternalLinkage,
                 GC_ALLOC_BYTES_NAME);
-            intrinsic->addFnAttr(Attribute::getWithAllocSizeArgs(ctx, 1, std::nullopt));
             return addGCAllocAttributes(intrinsic);
         });
 
@@ -293,6 +294,10 @@ namespace jl_well_known {
 
     using jl_intrinsics::addGCAllocAttributes;
 
+    // None of the allocators can use `allocsize` (see `addGCAllocAttributes`). The
+    // small and big allocators also take a size that includes the hidden GC header,
+    // which is not the size of what follows the pointer that they return.
+
     const WellKnownFunctionDescription GCBigAlloc(
         GC_BIG_ALLOC_NAME,
         [](Type *T_size) {
@@ -305,7 +310,6 @@ namespace jl_well_known {
                     false),
                 Function::ExternalLinkage,
                 GC_BIG_ALLOC_NAME);
-            bigAllocFunc->addFnAttr(Attribute::getWithAllocSizeArgs(ctx, 1, std::nullopt));
             return addGCAllocAttributes(bigAllocFunc);
         });
 
@@ -321,7 +325,6 @@ namespace jl_well_known {
                     false),
                 Function::ExternalLinkage,
                 GC_SMALL_ALLOC_NAME);
-            smallAllocFunc->addFnAttr(Attribute::getWithAllocSizeArgs(ctx, 2, std::nullopt));
             return addGCAllocAttributes(smallAllocFunc);
         });
 
@@ -355,7 +358,6 @@ namespace jl_well_known {
                     false),
                 Function::ExternalLinkage,
                 GC_ALLOC_TYPED_NAME);
-            allocTypedFunc->addFnAttr(Attribute::getWithAllocSizeArgs(ctx, 1, std::nullopt));
             return addGCAllocAttributes(allocTypedFunc);
         });
 

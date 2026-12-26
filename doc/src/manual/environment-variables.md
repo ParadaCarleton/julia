@@ -192,6 +192,8 @@ $(DEPOT_PATH[1])/logs/repl_history.jl
 ### [`JULIA_MAX_NUM_PRECOMPILE_FILES`](@id JULIA_MAX_NUM_PRECOMPILE_FILES)
 
 Sets the maximum number of different instances of a single package that are to be stored in the precompile cache (default = 10).
+Cache files that a running session has loaded are not removed, so a package can have more files
+than this while those sessions run.
 
 ### [`JULIA_OBJCACHE`](@id JULIA_OBJCACHE)
 
@@ -591,6 +593,23 @@ A few special features are supported:
 
 
 ## Debugging and profiling
+
+### [`JULIA_PKGIMAGE_DLOPEN`](@id JULIA_PKGIMAGE_DLOPEN)
+
+On macOS, Julia maps package images directly to speed up package loading.
+Julia's backtraces and profiler can still identify package code, but LLDB,
+Instruments and macOS crash reports rely on the system dynamic loader.
+To make package code visible to these tools, start Julia with
+
+```sh
+JULIA_PKGIMAGE_DLOPEN=1 julia
+```
+
+Any nonempty value other than `0` makes Julia load package images with `dlopen`.
+This variable has no effect on other operating systems.
+
+!!! compat "Julia 1.15"
+    This environment variable requires Julia 1.15 or later.
 
 ### [`JULIA_DEBUG`](@id JULIA_DEBUG)
 
