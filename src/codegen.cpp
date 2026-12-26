@@ -11087,22 +11087,28 @@ void emit_always_inline(jl_codegen_output_t &out,
 // module at once.
 void emit_llvmcall_modules(jl_codegen_output_t &out)
 {
-    // link the dependent llvmcall modules, but switch their entry's linkage to internal
+    // link the dependent llvmcall modules, but switch their definitions' linkage to internal
     // so that they don't conflict when they show up in the execution engine.
     if (!out.llvmcall_modules.empty()) {
         auto &M = out.get_module();
         Linker L{M};
         for (auto &Mod : out.llvmcall_modules) {
             SmallVector<std::string, 1> Exports;
-            for (const auto &F : Mod->functions())
-                if (!F.isDeclaration() && !F.hasLocalLinkage())
+            for (auto &F : Mod->functions()) {
+                if (F.isDeclaration() || F.hasLocalLinkage())
+                    continue;
+                // Isolate a conflicting definition before linking. Keep declarations eligible
+                // for resolution against a definition in this module.
+                if (auto *existing = M.getNamedValue(F.getName()); existing && !existing->isDeclaration())
+                    F.setLinkage(GlobalValue::InternalLinkage);
+                else
                     Exports.push_back(F.getName().str());
+            }
             bool error = L.linkInModule(std::move(Mod));
             assert(!error && "linking llvmcall modules failed");
             (void)error;
-            // `emit_llvmcall` made every other definition local. The linker renames a local
-            // definition whose name is taken, so a lookup of its name can find a function of `M`.
-            for (auto FN : Exports)
+            // A local definition can be renamed or dropped, so skip its name.
+            for (const auto &FN : Exports)
                 if (Function *F = M.getFunction(FN))
                     F->setLinkage(GlobalVariable::InternalLinkage);
         }

@@ -196,6 +196,27 @@ function llvmcall_unnamed_local(x::Int32)
 end
 @test llvmcall_unnamed_local(Int32(7)) === Int32(7)
 
+# Resolve a declaration in an earlier llvmcall module against a later definition.
+function llvmcall_shared_definition(x::Int32)
+    imported = llvmcall(("""
+        declare i32 @llvmcall_shared_helper(i32)
+        define i32 @entry(i32 %x) {
+            %result = call i32 @llvmcall_shared_helper(i32 %x)
+            ret i32 %result
+        }""", "entry"), Int32, Tuple{Int32}, x)
+    provided = llvmcall(("""
+        define i32 @llvmcall_shared_helper(i32 %x) {
+            %result = add i32 %x, 1
+            ret i32 %result
+        }
+        define i32 @entry(i32 %x) {
+            %result = call i32 @llvmcall_shared_helper(i32 %x)
+            ret i32 %result
+        }""", "entry"), Int32, Tuple{Int32}, x)
+    return (; imported, provided)
+end
+@test llvmcall_shared_definition(Int32(7)) === (imported = Int32(8), provided = Int32(8))
+
 # A definition in the IR module may have the name that codegen gives to a Julia function in the
 # same module, as when the IR was itself generated from Julia code
 @noinline llvmcall_namesake(x::Int) = x + parse(Int, "1")
