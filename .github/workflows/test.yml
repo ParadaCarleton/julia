@@ -52,7 +52,8 @@ jobs:
       # One zstd archive per master or main push or manual run, built even when tests fail; its sysimage is the downloadable build.
       - if: ${{ !cancelled() && matrix.shard == 1 && github.event_name != 'pull_request' && steps.build.conclusion == 'success' }}
         run: |
-          make -j$(nproc) binary-dist JULIA_CPU_TARGET="$JULIA_CPU_TARGET"
+          # tar lists every file. A pipe that a child process left non-blocking then fails with "write error".
+          make -j$(nproc) binary-dist JULIA_CPU_TARGET="$JULIA_CPU_TARGET" > "$RUNNER_TEMP/binary-dist.txt" || { tail -50 "$RUNNER_TEMP/binary-dist.txt"; exit 1; }
           tar --use-compress-program='zstd -T0 -10' -cf "julia-$GITHUB_SHA-linux-x86_64.tar.zst" julia-*/
       - if: ${{ !cancelled() && matrix.shard == 1 && github.event_name != 'pull_request' && steps.build.conclusion == 'success' }}
         uses: actions/upload-artifact@v4

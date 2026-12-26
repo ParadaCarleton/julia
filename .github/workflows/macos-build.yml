@@ -17,7 +17,8 @@ jobs:
       - run: |
           ./julia -e 'using InteractiveUtils; versioninfo(); Base.runtests(["core", "gc", "threads"]; ncores=2)'
       - if: ${{ !cancelled() }}
-        run: make binary-dist JULIA_CPU_TARGET="$JULIA_CPU_TARGET"
+        # tar lists every file. A pipe that a child process left non-blocking then fails with "write error".
+        run: make binary-dist JULIA_CPU_TARGET="$JULIA_CPU_TARGET" > "$RUNNER_TEMP/binary-dist.log" || { tail -50 "$RUNNER_TEMP/binary-dist.log"; exit 1; }
       - if: ${{ !cancelled() }}
         uses: actions/upload-artifact@v4
         with:
