@@ -90,11 +90,13 @@ JL_DLLEXPORT int jl_profile_clear_data(void) JL_CANSAFEPOINT
     int8_t gc_state = jl_gc_safe_enter(ptls);
     int cleared = 0;
     for (int i = 0; i < 1000 && !cleared; i++) {
-        uv_mutex_lock(&bt_data_prof_lock);
-        cleared = !jl_atomic_load_acquire(&profile_sampling);
-        if (cleared)
-            profile_bt_size_cur = 0;
-        uv_mutex_unlock(&bt_data_prof_lock);
+        // an all-task sample holds the lock while it unwinds
+        if (uv_mutex_trylock(&bt_data_prof_lock) == 0) {
+            cleared = !jl_atomic_load_acquire(&profile_sampling);
+            if (cleared)
+                profile_bt_size_cur = 0;
+            uv_mutex_unlock(&bt_data_prof_lock);
+        }
         if (!cleared)
             uv_sleep(1);
     }
