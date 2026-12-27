@@ -126,8 +126,12 @@ end
 # cumulative bytes allocated by the GC during compilation, counted while compile timing is on
 cumulative_compile_bytes() = ccall(:jl_cumulative_compile_bytes, UInt64, ())
 
-# number of tasks that infer or generate code on a thread right now; unlike the cumulative
-# counters, it shows a compile before the compile ends, and needs no `cumulative_compile_timing`
+"""
+    Base.compiling_task_count()
+
+Return the number of tasks currently running in a compilation timing region.
+This count includes work in progress and is available without enabling compile timing.
+"""
 compiling_task_count() = Int(ccall(:jl_get_compiling_task_count, UInt32, ()))
 
 function cumulative_compile_timing(b::Bool)
