@@ -886,6 +886,16 @@ JL_DLLEXPORT uint64_t jl_cumulative_compile_bytes(void)
 }
 
 /**
+ * @brief Get the number of tasks that infer or generate code on a thread at this moment.
+ *
+ * @return The number of compiling tasks. It needs no measurement of compile time.
+ */
+JL_DLLEXPORT uint32_t jl_get_compiling_task_count(void)
+{
+    return jl_atomic_load_relaxed(&jl_compiling_task_count);
+}
+
+/**
  * @brief Enable per-task timing.
  */
 JL_DLLEXPORT void jl_task_metrics_enable(void)

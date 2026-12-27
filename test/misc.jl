@@ -457,6 +457,22 @@ after_comp, after_recomp = Base.cumulative_compile_time_ns() # no need to turn t
 
 end # redirect_stdout
 
+# a compile counts while it runs, and no longer once it returns or throws
+@testset "count of compiling tasks" begin
+    script = """
+        const counts = Int[]
+        @generated inside(x) = (push!(counts, Base.compiling_task_count()); :x)
+        @generated failing(x) = error("no code")
+        count() = Base.compiling_task_count()
+        count()
+        print(count(), ' ')
+        inside(1); print(first(counts), ' ', count(), ' ')
+        try; failing(1); catch; end
+        print(count())
+        """
+    @test readchomp(`$(Base.julia_cmd()) --startup-file=no -t1 -e $script`) == "0 1 0 0"
+end
+
 # issue #48024, avoid overcounting timers
 begin
     double(x::Real) = 2x;
