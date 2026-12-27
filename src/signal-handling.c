@@ -87,9 +87,10 @@ JL_DLLEXPORT void jl_profile_clear_data(void)
     profile_bt_size_cur = 0;
 }
 
+// Whether the timer runs or a sample from before its stop is still in progress.
 JL_DLLEXPORT int jl_profile_is_running(void)
 {
-    return profile_running;
+    return profile_running || jl_atomic_load_acquire(&profile_sampling);
 }
 
 // Serialize admitting a sample with the timer's start and stop transitions.
@@ -110,15 +111,17 @@ static void jl_profile_sampling_end(void) JL_NOTSAFEPOINT
 
 // Wait until the sampler has left the buffer, at most about a second: the sampler can itself wait
 // for a lock that the caller holds, such as the loader's inside a `dl_iterate_phdr` callback.
-// `jl_profile_init` refuses to free the buffer while the sample goes on. Call it after
+// `jl_profile_init` refuses to free the buffer while the sample goes on. Return whether the
+// sampler has left. Call it after
 // `jl_profile_stop_timer`, and not from the sampler.
-JL_DLLEXPORT void jl_profile_wait_sampler(void) JL_CANSAFEPOINT
+JL_DLLEXPORT int jl_profile_wait_sampler(void) JL_CANSAFEPOINT
 {
     jl_ptls_t ptls = jl_current_task->ptls;
     int8_t gc_state = jl_gc_safe_enter(ptls);
     for (int i = 0; i < 1000 && jl_atomic_load_acquire(&profile_sampling); i++)
         uv_sleep(1);
     jl_gc_safe_leave(ptls, gc_state);
+    return !jl_atomic_load_acquire(&profile_sampling);
 }
 
 // Any function that acquires this lock must be either an unmanaged thread

@@ -731,7 +731,10 @@ end
 function stop_timer()
     ccall(:jl_profile_stop_timer, Cvoid, ())
     # `init`, `clear` and `fetch` use the buffer that a sample in progress still writes
-    ccall(:jl_profile_wait_sampler, Cvoid, ())
+    if ccall(:jl_profile_wait_sampler, Cint, ()) == 0
+        @warn "The profiler still writes its last sample. Wait until `Profile.is_running()` is false before you use the data."
+    end
+    return nothing
 end
 
 is_running() = ccall(:jl_profile_is_running, Cint, ())!=0
