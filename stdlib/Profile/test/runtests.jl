@@ -293,6 +293,24 @@ end
     end
 end
 
+@testset "init right after a stop" begin
+    # a sample in progress wrote into the buffer that `init` had freed
+    script = """
+        using Profile
+        const stop = Threads.Atomic{Bool}(false)
+        spin() = while !stop[]; sum(sin, 1:1000); yield(); end
+        workers = [Threads.@spawn spin() for _ in 1:8]
+        deadline = time() + 10
+        while time() < deadline
+            Profile.init(; n = 10^7, delay = 1e-4)
+            Profile.start_timer(); sleep(0.001); Profile.stop_timer()
+        end
+        stop[] = true
+        foreach(wait, workers)
+        """
+    @test success(pipeline(`$(Base.julia_cmd()) --startup-file=no -t4 -e $script`; stderr))
+end
+
 @testset "Profile.fetch() with and without meta" begin
     data_without = Profile.fetch(include_meta = false)
     data_with = Profile.fetch()

@@ -30,6 +30,7 @@ volatile size_t profile_bt_size_cur = 0;
 static volatile uint64_t nsecprof = 0;
 volatile int profile_running = 0;
 volatile int profile_all_tasks = 0;
+static _Atomic(int) profile_sampling = 0; // whether the sampler may be using the buffer
 static const uint64_t GIGA = 1000000000ULL;
 // Timers to take samples at intervals
 JL_DLLEXPORT void jl_profile_stop_timer(void) JL_NOTSAFEPOINT;
@@ -42,10 +43,9 @@ JL_DLLEXPORT int jl_profile_init(size_t maxsize, uint64_t delay_nsec)
 {
     uv_mutex_lock(&bt_data_prof_lock);
     if (profile_running) {
-        // the sampler may be writing into the buffer we are about to free. Note this
-        // only rules out re-initializing while running: `jl_profile_stop_timer` doesn't
-        // wait for a sampler iteration already under way, and the thread samplers write
-        // without taking this lock.
+        // the sampler may be writing into the buffer we are about to free. The thread
+        // samplers write without taking this lock, so a caller that has stopped the timer
+        // must also have called `jl_profile_wait_sampler`.
         uv_mutex_unlock(&bt_data_prof_lock);
         return -2;
     }
@@ -91,6 +91,31 @@ JL_DLLEXPORT void jl_profile_clear_data(void)
 JL_DLLEXPORT int jl_profile_is_running(void)
 {
     return profile_running;
+}
+
+// The sampler calls this before it reads `profile_running`, so that `jl_profile_wait_sampler`
+// sees the iteration or the iteration sees that profiling stopped.
+static void jl_profile_sampling_begin(void) JL_NOTSAFEPOINT
+{
+    jl_atomic_store_relaxed(&profile_sampling, 1);
+    jl_fence();
+}
+
+static void jl_profile_sampling_end(void) JL_NOTSAFEPOINT
+{
+    jl_atomic_store_release(&profile_sampling, 0);
+}
+
+// Wait until the sampler has left the buffer. Call it after `jl_profile_stop_timer`, and not
+// from the sampler, which stops its own timer when the buffer is full.
+JL_DLLEXPORT void jl_profile_wait_sampler(void)
+{
+    jl_ptls_t ptls = jl_current_task->ptls;
+    int8_t gc_state = jl_gc_safe_enter(ptls);
+    jl_fence();
+    while (jl_atomic_load_acquire(&profile_sampling))
+        uv_sleep(1);
+    jl_gc_safe_leave(ptls, gc_state);
 }
 
 // Any function that acquires this lock must be either an unmanaged thread

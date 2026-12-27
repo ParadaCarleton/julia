@@ -728,7 +728,11 @@ function start_timer(all_tasks::Bool=false)
 end
 
 
-stop_timer() = ccall(:jl_profile_stop_timer, Cvoid, ())
+function stop_timer()
+    ccall(:jl_profile_stop_timer, Cvoid, ())
+    # `init`, `clear` and `fetch` use the buffer that a sample in progress still writes
+    ccall(:jl_profile_wait_sampler, Cvoid, ())
+end
 
 is_running() = ccall(:jl_profile_is_running, Cint, ())!=0
 

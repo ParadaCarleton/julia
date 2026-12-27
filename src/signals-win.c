@@ -560,10 +560,13 @@ static DWORD WINAPI profile_bt( LPVOID lparam )
     jl_profile_prefault_tls();
     while (1) {
         DWORD timeout_ms = nsecprof / (GIGA / 1000);
+        jl_profile_sampling_end();
         Sleep(timeout_ms > 0 ? timeout_ms : 1);
+        jl_profile_sampling_begin();
         if (jl_profile_is_buffer_full())
             jl_profile_stop_timer(); // does not change the thread state
         if (!profile_running) {
+            jl_profile_sampling_end();
             uv_mutex_lock(&bt_data_prof_lock);
             while (!profile_running)
                 uv_cond_wait(&bt_data_prof_cond, &bt_data_prof_lock);
