@@ -108,13 +108,15 @@ static void jl_profile_sampling_end(void) JL_NOTSAFEPOINT
     jl_atomic_store_release(&profile_sampling, 0);
 }
 
-// Wait until the sampler has left the buffer. Call it after `jl_profile_stop_timer`, and not
-// from the sampler, which stops its own timer when the buffer is full.
+// Wait until the sampler has left the buffer, at most about a second: the sampler can itself wait
+// for a lock that the caller holds, such as the loader's inside a `dl_iterate_phdr` callback.
+// `jl_profile_init` refuses to free the buffer while the sample goes on. Call it after
+// `jl_profile_stop_timer`, and not from the sampler.
 JL_DLLEXPORT void jl_profile_wait_sampler(void) JL_CANSAFEPOINT
 {
     jl_ptls_t ptls = jl_current_task->ptls;
     int8_t gc_state = jl_gc_safe_enter(ptls);
-    while (jl_atomic_load_acquire(&profile_sampling))
+    for (int i = 0; i < 1000 && jl_atomic_load_acquire(&profile_sampling); i++)
         uv_sleep(1);
     jl_gc_safe_leave(ptls, gc_state);
 }
