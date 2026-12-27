@@ -301,9 +301,12 @@ end
         spin() = while !stop[]; sum(sin, 1:1000); yield(); end
         workers = [Threads.@spawn spin() for _ in 1:8]
         deadline = time() + 10
+        all_tasks = false
         while time() < deadline
             Profile.init(; n = 10^7, delay = 1e-4)
-            Profile.start_timer(); sleep(0.001); Profile.stop_timer()
+            Profile.start_timer(all_tasks); sleep(0.001); Profile.stop_timer()
+            @assert !Profile.is_running()
+            all_tasks = !all_tasks
         end
         stop[] = true
         foreach(wait, workers)

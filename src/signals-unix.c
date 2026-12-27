@@ -1468,15 +1468,16 @@ static void *signal_listener(void *arg) JL_NOTSAFEPOINT
             // pick up libraries loaded without jl_dlopen
             fh_modules_refresh();
 #endif
-            jl_profile_sampling_begin();
-            if (profile_all_tasks) {
-                // Don't take the stackwalk lock here since it's already taken in `jl_rec_backtrace`
-                jl_profile_task();
+            if (jl_profile_sampling_begin()) {
+                if (profile_all_tasks) {
+                    // Don't take the stackwalk lock here since it's already taken in `jl_rec_backtrace`
+                    jl_profile_task();
+                }
+                else {
+                    do_profile();
+                }
+                jl_profile_sampling_end();
             }
-            else {
-                do_profile();
-            }
-            jl_profile_sampling_end();
         }
 #ifndef HAVE_MACH
         if (profile_running) {

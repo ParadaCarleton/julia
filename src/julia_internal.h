@@ -285,8 +285,8 @@ JL_DLLEXPORT jl_record_backtrace_result_t jl_record_backtrace(jl_task_t *t, stru
 extern volatile struct _jl_bt_element_t *profile_bt_data_prof;
 extern volatile size_t profile_bt_size_max;
 extern volatile size_t profile_bt_size_cur;
-extern volatile int profile_running;
-extern volatile int profile_all_tasks;
+extern _Atomic(int) profile_running;
+extern _Atomic(int) profile_all_tasks;
 // Ensures that we can safely read the `live_tasks`field of every TLS when profiling.
 // We want to avoid the case that a GC gets interleaved with `jl_profile_task` and shrinks
 // the `live_tasks` array while we are reading it or frees tasks that are being profiled.
