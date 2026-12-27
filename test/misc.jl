@@ -477,14 +477,28 @@ end # redirect_stdout
         # another thread sees the compile
         const started, release = Threads.Atomic{Bool}(false), Threads.Atomic{Bool}(false)
         @generated blocked(x) = (started[] = true; while !release[]; ccall(:jl_cpu_pause, Cvoid, ()); GC.safepoint(); end; :x)
-        task = Threads.@spawn blocked(1)
-        while !started[]; GC.safepoint(); end
-        print(count(), ' ')
-        release[] = true
+        task = Threads.@spawn :default Base.invokelatest(blocked, 1)
+        try
+            ready = timedwait(60; pollint=0.001) do
+                @assert 0 <= count() <= Threads.maxthreadid()
+                started[] || istaskdone(task)
+            end
+            ready === :ok || error("compiler worker never entered its generator")
+            started[] || fetch(task)
+            @assert started[]
+            print(count(), ' ')
+        finally
+            release[] = true
+        end
+        finished = timedwait(60; pollint=0.001) do
+            @assert 0 <= count() <= Threads.maxthreadid()
+            istaskdone(task)
+        end
+        finished === :ok || error("compiler worker did not finish after release")
         fetch(task)
         print(count())
         """
-    @test readchomp(`$(Base.julia_cmd()) --startup-file=no -t2 -e $script`) == "0 1 0 0 1 0"
+    @test readchomp(`$(Base.julia_cmd()) --startup-file=no --threads=1,1 -e $script`) == "0 1 0 0 1 0"
 end
 
 # issue #48024, avoid overcounting timers
