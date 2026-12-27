@@ -467,7 +467,12 @@ end # redirect_stdout
         count()
         print(count(), ' ')
         inside(1); print(first(counts), ' ', count(), ' ')
-        try; failing(1); catch; end
+        try
+            failing(1)
+            error("expected the generator to fail")
+        catch err
+            err isa ErrorException && err.msg == "no code" || rethrow()
+        end
         print(count())
         """
     @test readchomp(`$(Base.julia_cmd()) --startup-file=no -t1 -e $script`) == "0 1 0 0"
