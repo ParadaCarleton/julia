@@ -886,27 +886,6 @@ JL_DLLEXPORT uint64_t jl_cumulative_compile_bytes(void)
 }
 
 /**
- * @brief Count the threads whose current task is inside a compile timing region.
- *
- * Call it from a GC-unsafe region, as `ccall` does: no collection can then free a task that is read here.
- * It needs no measurement of compile time.
- *
- * @return The number of tasks that compile now.
- */
-JL_DLLEXPORT uint32_t jl_get_compiling_task_count(void) JL_NOTSAFEPOINT
-{
-    uint32_t count = 0;
-    int nthreads = jl_atomic_load_acquire(&jl_n_threads);
-    jl_ptls_t *states = jl_atomic_load_relaxed(&jl_all_tls_states);
-    for (int i = 0; i < nthreads; i++) {
-        jl_ptls_t ptls = states[i];
-        jl_task_t *task = ptls == NULL ? NULL : jl_atomic_load_relaxed(&ptls->current_task);
-        count += task != NULL && (task->reentrant_timing & 1);
-    }
-    return count;
-}
-
-/**
  * @brief Enable per-task timing.
  */
 JL_DLLEXPORT void jl_task_metrics_enable(void)
