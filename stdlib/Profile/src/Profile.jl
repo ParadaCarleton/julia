@@ -191,7 +191,10 @@ end
 
 Clear any existing backtraces from the internal buffer.
 """
-clear() = ccall(:jl_profile_clear_data, Cvoid, ())
+function clear()
+    ccall(:jl_profile_clear_data, Cint, ()) == 0 && error("the profiler still writes a sample; its data was not cleared")
+    return nothing
+end
 
 const LineInfoDict = Dict{UInt64, Vector{StackFrame}}
 const LineInfoFlatDict = Dict{UInt64, StackFrame}

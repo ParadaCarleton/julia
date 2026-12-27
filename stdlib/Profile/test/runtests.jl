@@ -293,8 +293,8 @@ end
     end
 end
 
-@testset "init right after a stop" begin
-    # a sample in progress wrote into the buffer that `init` had freed
+@testset "init right after a stop, and clear during a profile" begin
+    # a sample in progress wrote into the buffer that `init` had freed or `clear` had reset
     script = """
         using Profile
         const stop = Threads.Atomic{Bool}(false)
@@ -304,7 +304,7 @@ end
         all_tasks = false
         while time() < deadline
             Profile.init(; n = 10^7, delay = 1e-4)
-            Profile.start_timer(all_tasks); sleep(0.001); Profile.stop_timer()
+            Profile.start_timer(all_tasks); sleep(0.001); Profile.clear(); sleep(0.001); Profile.stop_timer()
             @assert !Profile.is_running()
             all_tasks = !all_tasks
         end

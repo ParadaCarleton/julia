@@ -82,9 +82,24 @@ JL_DLLEXPORT uint64_t jl_profile_delay_nsec(void)
     return nsecprof;
 }
 
-JL_DLLEXPORT void jl_profile_clear_data(void)
+// Empty the buffer between two samples: a sample reads the length twice, and a reset in between
+// makes it write past the end. Return whether the sampler left the buffer within about a second.
+JL_DLLEXPORT int jl_profile_clear_data(void) JL_CANSAFEPOINT
 {
-    profile_bt_size_cur = 0;
+    jl_ptls_t ptls = jl_current_task->ptls;
+    int8_t gc_state = jl_gc_safe_enter(ptls);
+    int cleared = 0;
+    for (int i = 0; i < 1000 && !cleared; i++) {
+        uv_mutex_lock(&bt_data_prof_lock);
+        cleared = !jl_atomic_load_acquire(&profile_sampling);
+        if (cleared)
+            profile_bt_size_cur = 0;
+        uv_mutex_unlock(&bt_data_prof_lock);
+        if (!cleared)
+            uv_sleep(1);
+    }
+    jl_gc_safe_leave(ptls, gc_state);
+    return cleared;
 }
 
 // Whether the timer runs or a sample from before its stop is still in progress.
@@ -112,8 +127,7 @@ static void jl_profile_sampling_end(void) JL_NOTSAFEPOINT
 // Wait until the sampler has left the buffer, at most about a second: the sampler can itself wait
 // for a lock that the caller holds, such as the loader's inside a `dl_iterate_phdr` callback.
 // `jl_profile_init` refuses to free the buffer while the sample goes on. Return whether the
-// sampler has left. Call it after
-// `jl_profile_stop_timer`, and not from the sampler.
+// sampler has left. Call it after `jl_profile_stop_timer`, and not from the sampler.
 JL_DLLEXPORT int jl_profile_wait_sampler(void) JL_CANSAFEPOINT
 {
     jl_ptls_t ptls = jl_current_task->ptls;
