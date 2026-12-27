@@ -42,10 +42,9 @@ JL_DLLEXPORT int jl_profile_start_timer(uint8_t) JL_NOTSAFEPOINT;
 JL_DLLEXPORT int jl_profile_init(size_t maxsize, uint64_t delay_nsec)
 {
     uv_mutex_lock(&bt_data_prof_lock);
-    if (profile_running) {
-        // the sampler may be writing into the buffer we are about to free. The thread
-        // samplers write without taking this lock, so a caller that has stopped the timer
-        // must also have called `jl_profile_wait_sampler`.
+    if (profile_running || jl_atomic_load_acquire(&profile_sampling)) {
+        // the sampler may be writing into the buffer we are about to free, also after another
+        // task stopped the timer and still waits in `jl_profile_wait_sampler`.
         uv_mutex_unlock(&bt_data_prof_lock);
         return -2;
     }
