@@ -295,6 +295,7 @@ typedef struct JL_GC_TRACKED_TYPE _jl_task_t {
     jl_ucontext_t ctx; // pointer into stkbuf, if suspended
     // open compile-allocation segment: whether it is measured, and its starting thread count
     uint8_t compile_allocd_measured;
+    _Atomic(uint8_t) compiling; // whether a segment of the compile window is open; other threads read it
     int64_t compile_allocd_start;
 } jl_task_t;
 

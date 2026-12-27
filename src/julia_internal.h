@@ -408,6 +408,7 @@ STATIC_INLINE void jl_compile_allocd_open(jl_task_t *ct) JL_NOTSAFEPOINT
 {
     ct->compile_allocd_measured = jl_atomic_load_relaxed(&jl_measure_compile_time_enabled) != 0;
     ct->compile_allocd_start = jl_thread_allocd_monotonic(ct->ptls);
+    jl_atomic_store_relaxed(&ct->compiling, 1);
 }
 
 // Charge the segment's bytes only if measurement spans it, so bytes before `@timed` stay out.
@@ -416,6 +417,7 @@ STATIC_INLINE void jl_compile_allocd_close(jl_task_t *ct) JL_NOTSAFEPOINT
     if (ct->compile_allocd_measured && jl_atomic_load_relaxed(&jl_measure_compile_time_enabled))
         jl_atomic_fetch_add_relaxed(&jl_cumulative_compile_allocd,
             (uint64_t)(jl_thread_allocd_monotonic(ct->ptls) - ct->compile_allocd_start));
+    jl_atomic_store_relaxed(&ct->compiling, 0);
 }
 
 // Global *atomic* integer controlling *process-wide* task timing.

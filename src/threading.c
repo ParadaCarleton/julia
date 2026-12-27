@@ -392,7 +392,7 @@ JL_DLLEXPORT uint32_t jl_get_compiling_task_count(void) JL_NOTSAFEPOINT
     for (int i = 0; i < nthreads; i++) {
         jl_ptls_t ptls = states[i];
         jl_task_t *task = ptls == NULL ? NULL : jl_atomic_load_acquire(&ptls->current_task);
-        count += task != NULL && (*(volatile uint8_t*)&task->reentrant_timing & 1);
+        count += task != NULL && jl_atomic_load_relaxed(&task->compiling);
     }
     return count;
 }
