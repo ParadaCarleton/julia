@@ -504,7 +504,7 @@ JL_NO_ASAN static void ctx_switch(jl_task_t *lastt) JL_CANSAFEPOINT
 
     // set up global state for new task and clear global state for old task
     t->ptls = ptls;
-    jl_atomic_store_relaxed(&ptls->current_task, t);
+    jl_atomic_store_release(&ptls->current_task, t);
     JL_GC_PROMISE_ROOTED(t);
     jl_signal_fence();
     jl_set_pgcstack(&t->gcstack);
@@ -1601,7 +1601,7 @@ jl_task_t *jl_init_root_task(jl_ptls_t ptls, void *stack_lo, void *stack_hi)
         jl_atomic_store_relaxed(&ct->last_started_running_at, 0);
     }
     ptls->root_task = ct;
-    jl_atomic_store_relaxed(&ptls->current_task, ct);
+    jl_atomic_store_release(&ptls->current_task, ct);
     JL_GC_PROMISE_ROOTED(ct);
     jl_set_pgcstack(&ct->gcstack);
     assert(jl_current_task == ct);
