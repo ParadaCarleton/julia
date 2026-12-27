@@ -129,8 +129,9 @@ cumulative_compile_bytes() = ccall(:jl_cumulative_compile_bytes, UInt64, ())
 """
     Base.compiling_task_count()
 
-Return the number of tasks currently running in a compilation timing region.
-This count includes work in progress and is available without enabling compile timing.
+Return the number of threads whose current task is inside a compile timing region.
+The count includes a compile in progress and is available without enabling compile timing.
+Reflection such as `code_typed` runs inference outside these regions, so it does not count.
 """
 compiling_task_count() = Int(ccall(:jl_get_compiling_task_count, UInt32, ()))
 

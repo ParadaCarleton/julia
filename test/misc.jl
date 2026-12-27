@@ -473,9 +473,18 @@ end # redirect_stdout
         catch err
             err isa ErrorException && err.msg == "no code" || rethrow()
         end
+        print(count(), ' ')
+        # another thread sees the compile
+        const started, release = Threads.Atomic{Bool}(false), Threads.Atomic{Bool}(false)
+        @generated blocked(x) = (started[] = true; while !release[]; ccall(:jl_cpu_pause, Cvoid, ()); GC.safepoint(); end; :x)
+        task = Threads.@spawn blocked(1)
+        while !started[]; GC.safepoint(); end
+        print(count(), ' ')
+        release[] = true
+        fetch(task)
         print(count())
         """
-    @test readchomp(`$(Base.julia_cmd()) --startup-file=no -t1 -e $script`) == "0 1 0 0"
+    @test readchomp(`$(Base.julia_cmd()) --startup-file=no -t2 -e $script`) == "0 1 0 0 1 0"
 end
 
 # issue #48024, avoid overcounting timers
