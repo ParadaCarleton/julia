@@ -434,7 +434,11 @@ public:
     DenseMap<AttributeList, std::map<
         std::tuple<GlobalVariable*, FunctionType*, CallingConv::ID>,
         GlobalVariable*>> allPltMap;
-    SmallVector<std::unique_ptr<Module>, 0> llvmcall_modules;
+    struct LLVMCallModule {
+        std::unique_ptr<Module> module;
+        std::string entry_name;
+    };
+    SmallVector<LLVMCallModule, 0> llvmcall_modules;
 
     // inputs
     const DataLayout &DL;

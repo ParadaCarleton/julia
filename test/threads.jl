@@ -735,10 +735,11 @@ let e = Base.Event(true),
     newthreads = zeros(Int16, length(tids))
     onces = Vector{Vector{Nothing}}(undef, length(tids))
     allonces = Vector{Vector{Vector{Nothing}}}(undef, length(tids))
-    # allocate closure memory to last until all threads are started
+    # Scan the TLS table while other foreign threads are still joining it.
     cls = [function cl()
             GC.gc(false) # stress test the GC-safepoint mechanics of jl_adopt_thread
             try
+                @test 0 <= Base.compiling_task_count() <= Threads.maxthreadid()
                 newthreads[i] = threadid()
                 local y = once()
                 onces[i] = y

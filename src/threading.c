@@ -55,6 +55,7 @@ extern "C" {
 JL_DLLEXPORT _Atomic(uint8_t) jl_measure_compile_time_enabled = 0;
 JL_DLLEXPORT _Atomic(uint64_t) jl_cumulative_compile_time = 0;
 JL_DLLEXPORT _Atomic(uint64_t) jl_cumulative_recompile_time = 0;
+JL_DLLEXPORT _Atomic(uint64_t) jl_cumulative_compile_allocd = 0;
 
 JL_DLLEXPORT _Atomic(uint8_t) jl_task_metrics_enabled = 0;
 
@@ -372,6 +373,29 @@ static inline uint32_t jl_mutex_park_idx(jl_mutex_t *lock) JL_NOTSAFEPOINT
 #define jl_mutex_owner(w)     ((jl_task_t*)((uintptr_t)(w) & ~JL_MUTEX_PARKED))
 #define jl_mutex_parked(w)    ((uintptr_t)(w) & JL_MUTEX_PARKED)
 #define jl_mutex_with_park(t) ((jl_task_t*)((uintptr_t)(t) | JL_MUTEX_PARKED))
+
+/**
+ * @brief Count the threads whose current task is inside a compile timing region.
+ *
+ * Call it from a GC-unsafe region, as `ccall` does: no collection can then free a task that is read here.
+ * It needs no measurement of compile time.
+ * The count is an estimate: a task can start, end or change its thread while the threads are read.
+ *
+ * @return The number of tasks that compile now.
+ */
+JL_DLLEXPORT uint32_t jl_get_compiling_task_count(void) JL_NOTSAFEPOINT
+{
+    uint32_t count = 0;
+    int nthreads = jl_atomic_load_acquire(&jl_n_threads);
+    // the table can grow before the new thread count is published
+    jl_ptls_t *states = jl_atomic_load_acquire(&jl_all_tls_states);
+    for (int i = 0; i < nthreads; i++) {
+        jl_ptls_t ptls = states[i];
+        jl_task_t *task = ptls == NULL ? NULL : jl_atomic_load_acquire(&ptls->current_task);
+        count += task != NULL && jl_atomic_load_relaxed(&task->compiling);
+    }
+    return count;
+}
 
 // return calling thread's ID
 JL_DLLEXPORT int16_t jl_threadid(void)

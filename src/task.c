@@ -504,7 +504,7 @@ JL_NO_ASAN static void ctx_switch(jl_task_t *lastt) JL_CANSAFEPOINT
 
     // set up global state for new task and clear global state for old task
     t->ptls = ptls;
-    jl_atomic_store_relaxed(&ptls->current_task, t);
+    jl_atomic_store_release(&ptls->current_task, t);
     JL_GC_PROMISE_ROOTED(t);
     jl_signal_fence();
     jl_set_pgcstack(&t->gcstack);
@@ -687,6 +687,9 @@ JL_DLLEXPORT void jl_switch(void) JL_CANSAFEPOINT_ENTER_LEAVE
     ptls->finalizers_inhibited = 0;
 
     jl_timing_block_t *blk = jl_timing_block_task_exit(ct, ptls);
+    int compiling = ct->reentrant_timing & 1;
+    if (compiling)
+        jl_compile_allocd_close(ct);
     ctx_switch(ct);
 
 #ifdef MIGRATE_TASKS
@@ -707,6 +710,8 @@ JL_DLLEXPORT void jl_switch(void) JL_CANSAFEPOINT_ENTER_LEAVE
            0 == ptls->finalizers_inhibited);
     ptls->finalizers_inhibited = finalizers_inhibited;
     jl_timing_block_task_enter(ct, ptls, blk); (void)blk;
+    if (compiling)
+        jl_compile_allocd_open(ct);
 
     sig_atomic_t other_defer_signal = ptls->defer_signal;
     ptls->defer_signal = defer_signal;
@@ -1118,6 +1123,7 @@ JL_DLLEXPORT jl_task_t *jl_new_task(jl_value_t *start, jl_value_t *completion_fu
     t->ptls = NULL;
     t->world_age = ct->world_age;
     t->reentrant_timing = 0;
+    jl_atomic_store_relaxed(&t->compiling, 0);
     t->metrics_enabled = jl_atomic_load_relaxed(&jl_task_metrics_enabled) != 0;
     jl_atomic_store_relaxed(&t->first_enqueued_at, 0);
     jl_atomic_store_relaxed(&t->last_started_running_at, 0);
@@ -1580,6 +1586,7 @@ jl_task_t *jl_init_root_task(jl_ptls_t ptls, void *stack_lo, void *stack_hi)
     ct->ptls = ptls;
     ct->world_age = 1; // OK to run Julia code on this task
     ct->reentrant_timing = 0;
+    jl_atomic_store_relaxed(&ct->compiling, 0);
     jl_atomic_store_relaxed(&ct->running_time_ns, 0);
     jl_atomic_store_relaxed(&ct->finished_at, 0);
     ct->metrics_enabled = jl_atomic_load_relaxed(&jl_task_metrics_enabled) != 0;
@@ -1594,7 +1601,7 @@ jl_task_t *jl_init_root_task(jl_ptls_t ptls, void *stack_lo, void *stack_hi)
         jl_atomic_store_relaxed(&ct->last_started_running_at, 0);
     }
     ptls->root_task = ct;
-    jl_atomic_store_relaxed(&ptls->current_task, ct);
+    jl_atomic_store_release(&ptls->current_task, ct);
     JL_GC_PROMISE_ROOTED(ct);
     jl_set_pgcstack(&ct->gcstack);
     assert(jl_current_task == ct);

@@ -1285,6 +1285,127 @@ end
     end
 end
 
+const generator_lock = ReentrantLock()
+const generator_lock_attempt = Threads.Atomic{Int}(-1)
+@generated function takes_generator_lock(::Val{N}) where {N}
+    generator_lock_attempt[] = Threads.LOCK_CONFLICT_COUNT[]
+    lock(generator_lock)
+    unlock(generator_lock)
+    return N
+end
+# Verify contended generator calls can finish or report that their holder cannot run.
+@testset "a generated function waits for a lock without a task switch" begin
+    if Threads.nthreads() > 1
+        Threads.lock_profiling(true)
+        try
+            held = Base.Event()
+            holder = Threads.@spawn lock(generator_lock) do
+                notify(held)
+                started = time_ns()
+                while time_ns() - started < 60_000_000_000
+                    before = generator_lock_attempt[]
+                    if before >= 0 && Threads.LOCK_CONFLICT_COUNT[] > before
+                        GC.gc(false)
+                        return true
+                    end
+                    GC.safepoint()
+                end
+                return false
+            end
+            waiter = Threads.@spawn begin
+                wait(held)
+                @invokelatest takes_generator_lock(Val(1))
+            end
+            @test fetch(holder)
+            @test fetch(waiter) == 1
+        finally
+            Threads.lock_profiling(false)
+        end
+    end
+    # `@async` binds both tasks to this thread, so the holder cannot run while the other one waits in place.
+    waiter = lock(generator_lock) do
+        task = @async @invokelatest takes_generator_lock(Val(21))
+        @test_throws "can only run on this thread" fetch(task)
+        task
+    end
+    @test istaskfailed(waiter)
+    @test (@invokelatest takes_generator_lock(Val(22))) == 22
+
+    # A holder on another thread that never releases the lock ends the wait after the given time.
+    if Threads.nthreads() > 1
+        held, release_holder = Base.Event(), Threads.Atomic{Bool}(false)
+        holder = Threads.@spawn lock(generator_lock) do
+            notify(held)
+            while !release_holder[]
+                GC.safepoint()
+            end
+        end
+        # A spawned waiter can move off the thread that the holder keeps busy.
+        waiter = Threads.@spawn begin
+            wait(held)
+            try
+                Base.lock_in_place(generator_lock, UInt64(50_000_000))
+            finally
+                release_holder[] = true
+            end
+        end
+        @test_throws "waited too long for a lock" fetch(waiter)
+        wait(holder)
+        @test Base.lock_in_place(generator_lock, UInt64(60_000_000_000)) === nothing
+        unlock(generator_lock)
+
+        # A release starts the wait again, even if the waiter loses the race for the lock:
+        # `unlock` clears `locked_by` before `havelock`, so set that state by hand between two holds.
+        # Each hold is shorter than the given time, and their sum is longer.
+        contended = ReentrantLock()
+        other_task = Task(Returns(nothing))
+        @atomic contended.locked_by = other_task
+        @atomic contended.havelock = 0x01
+        waiter = Threads.@spawn begin
+            Base.lock_in_place(contended, UInt64(2_000_000_000))
+            unlock(contended)
+        end
+        releaser = Threads.@spawn begin
+            Libc.systemsleep(1.2)
+            @atomic contended.locked_by = nothing
+            Libc.systemsleep(0.2)
+            @atomic contended.locked_by = other_task
+            Libc.systemsleep(1.2)
+            @atomic contended.locked_by = nothing
+            @atomic contended.havelock = 0x00
+        end
+        wait(releaser)
+        @test fetch(waiter) === nothing
+    end
+
+    if Threads.threadpoolsize(:default) == 1
+        for pool in (:default, :foreign)
+            held = Base.Event()
+            release_holder = Base.Event()
+            holder = Task() do
+                lock(generator_lock) do
+                    notify(held)
+                    wait(release_holder)
+                end
+            end
+            holder.sticky = false
+            @test ccall(:jl_set_task_threadpoolid, Cint, (Any, Int8), holder, Threads._sym_to_tpid(pool)) == 1
+            schedule(holder)
+            id = pool === :default ? 23 : 24
+            waiter = Threads.@spawn begin
+                wait(held)
+                try
+                    @invokelatest takes_generator_lock(Val(id))
+                finally
+                    notify(release_holder)
+                end
+            end
+            @test_throws "can only run on this thread" fetch(waiter)
+            wait(holder)
+        end
+    end
+end
+
 # issue #41546, thread-safe package loading
 @testset "package loading" begin
     ntasks = max(threadpoolsize(:default), 4)

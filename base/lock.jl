@@ -183,6 +183,53 @@ end
 end
 
 """
+    runs_beside_this_thread(holder::Task)
+
+Return whether `holder` is eligible to run on another thread.
+"""
+function runs_beside_this_thread(holder::Task)
+    holder_thread = Threads.threadid(holder)
+    if holder_thread != 0
+        return holder_thread != Threads.threadid()
+    end
+    pool = Threads.threadpool(holder)
+    if pool === :foreign
+        return assigned_workqueue_thread(pool) != Threads.threadid()
+    end
+    return pool !== Threads.threadpool() || Threads.threadpoolsize(pool) > 1
+end
+
+# Nanoseconds that a generated function waits for one holder of a lock
+const GENERATOR_LOCK_PATIENCE = UInt64(600_000_000_000)
+
+"""
+    lock_in_place(rl::ReentrantLock, patience::UInt64)
+
+Acquire `rl` without switching tasks.
+Throw if the holder can run only on this thread, or if one task holds `rl` for `patience` nanoseconds:
+the holder may itself wait for a task that can run only on this thread.
+"""
+function lock_in_place(rl::ReentrantLock, patience::UInt64)
+    waiter = current_task()
+    last_holder, since = nothing, time_ns()
+    while true
+        holder = @atomic :acquire rl.locked_by
+        if holder === nothing || holder === waiter
+            trylock(rl) && return
+            last_holder = nothing  # a release starts the wait again
+        elseif !runs_beside_this_thread(holder)
+            error("a generated function waits for a lock whose holder can only run on this thread")
+        elseif holder !== last_holder
+            last_holder, since = holder, time_ns()
+        elseif time_ns() - since > patience
+            error("a generated function waited too long for a lock; its holder may wait for this thread")
+        end
+        ccall(:jl_cpu_pause, Cvoid, ())
+        GC.safepoint()
+    end
+end
+
+"""
     lock(lock)
 
 Acquire the `lock` when it becomes available.
@@ -194,6 +241,9 @@ Each `lock` must be matched by an [`unlock`](@ref).
 @inline function lock(rl::ReentrantLock)
     trylock(rl) || (@noinline function slowlock(rl::ReentrantLock)
         Threads.lock_profiling() && Threads.inc_lock_conflict_count()
+        # A generated function may not switch tasks.
+        # The failed `yield` below would also leave this task in the run queue.
+        ccall(:jl_is_in_pure_context, Bool, ()) && return lock_in_place(rl, GENERATOR_LOCK_PATIENCE)
         c = rl.cond_wait
         ct = current_task()
         iteration = 1

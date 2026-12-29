@@ -561,13 +561,15 @@ static DWORD WINAPI profile_bt( LPVOID lparam )
     while (1) {
         DWORD timeout_ms = nsecprof / (GIGA / 1000);
         Sleep(timeout_ms > 0 ? timeout_ms : 1);
-        if (jl_profile_is_buffer_full())
-            jl_profile_stop_timer(); // does not change the thread state
-        if (!profile_running) {
+        if (!jl_profile_sampling_begin()) {
             uv_mutex_lock(&bt_data_prof_lock);
             while (!profile_running)
                 uv_cond_wait(&bt_data_prof_cond, &bt_data_prof_lock);
             uv_mutex_unlock(&bt_data_prof_lock);
+            continue;
+        }
+        if (jl_profile_is_buffer_full()) {
+            jl_profile_stop_timer(); // does not change the thread state
         }
         else if (profile_all_tasks) {
             // Don't take the stackwalk lock here since it's already taken in `jl_rec_backtrace`
@@ -679,6 +681,7 @@ static DWORD WINAPI profile_bt( LPVOID lparam )
             }
             jl_check_profile_autostop();
         }
+        jl_profile_sampling_end();
     }
     // this is unreachable, but would be the relevant cleanup
     uv_mutex_lock(&bt_data_prof_lock);

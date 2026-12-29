@@ -977,6 +977,13 @@ const Workqueue = Workqueues[1] # default work queue is thread 1 // TODO: deprec
 
 workqueue_for(tid::Int) = Workqueues[tid]
 
+"""
+    assigned_workqueue_thread(pool::Symbol)
+
+Return the queue's thread for a non-sticky task in a single-thread pool or the foreign pool.
+"""
+assigned_workqueue_thread(pool::Symbol) = pool === :interactive ? 1 : Threads.threadpoolsize(:interactive) + 1
+
 function enq_work(t::Task)
     (t._state === task_state_runnable && t.queue === nothing) || error("schedule: Task not runnable")
 
@@ -1017,7 +1024,7 @@ function enq_work(t::Task)
         if tp === :foreign || Threads.threadpoolsize(tp) == 1
             # There's only one thread in the task's assigned thread pool;
             # use its work queue.
-            tid = (tp === :interactive) ? 1 : Threads.threadpoolsize(:interactive)+1
+            tid = assigned_workqueue_thread(tp)
             ccall(:jl_set_task_tid, Cint, (Any, Cint), t, tid-1)
             push!(workqueue_for(tid), t)
         else
