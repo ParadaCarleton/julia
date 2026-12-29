@@ -724,6 +724,57 @@ end
     @test small_time < big_remaining / 4
 end
 
+@testset "a small function is not held back by a large one that calls it" begin
+    # One thread compiles a large function. The small function that it calls is compiled
+    # along with it, and should be usable by this thread before the large one is done.
+    program = raw"""
+        # a long chain of dependent operations: quick to infer, slow for LLVM
+        function define_big(n)
+            body = Expr(:block)
+            for i in 1:n
+                push!(body.args, :(x = x * $(i % 7 + 3) + y))
+                push!(body.args, :(y = xor(y, x >> $(i % 13 + 1))))
+            end
+            push!(body.args, :(return x + small(y)))
+            @eval big(x::Int, y::Int) = $body
+        end
+        @noinline small(x::Int) = 3x + 1
+        define_big(parse(Int, ARGS[1]))
+        function main()
+            mi = Base.method_instance((typeof(big), Int, Int))
+            big_done = Threads.Atomic{Float64}(0.0)
+            tb = Threads.@spawn begin
+                Base.invokelatest(big, 1, 2)
+                big_done[] = time()
+                Threads.threadid()
+            end
+            # wait without yielding, so that the task runs on the other thread, until `big`
+            # and `small` have been handed to the JIT
+            while !(isdefined(mi, :cache) && mi.cache.invoke != C_NULL)
+                GC.safepoint()
+                Libc.systemsleep(0.001)
+            end
+            small_start = time()
+            small_time = @elapsed Base.invokelatest(small, 1)
+            Threads.threadid() == fetch(tb) && error("compiled on the main thread")
+            println(small_time, " ", big_done[] - small_start)
+        end
+        main()
+    """
+    # how long `big` takes depends on the machine, so grow it until it is slow enough to
+    # tell whether `small` waited for it
+    local small_time, big_remaining
+    for n in (4000, 8000, 16000)
+        cmd = `$(Base.julia_cmd()) --depwarn=error --rr-detach --startup-file=no --threads=2 -e $program $n`
+        # without the objcache, which would skip LLVM after the first run
+        output = read(pipeline(addenv(cmd, "JULIA_OBJCACHE" => "0"); stderr), String)
+        small_time, big_remaining = parse.(Float64, split(output))
+        big_remaining > 1 && break
+    end
+    @test big_remaining > 1
+    @test small_time < big_remaining / 4
+end
+
 @testset "--timeout-for-safepoint-straggler command-line flag" begin
     program = "
         function main()
