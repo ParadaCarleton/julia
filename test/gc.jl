@@ -261,13 +261,14 @@ end
 
 pool_live_bytes() = ccall(:jl_gc_pool_live_bytes, Int64, ())
 
-# Check that quick sweeps count full old pages and full sweeps reclaim them.
+# Check that pool and heap counters account for full old pages and their reclamation.
 function old_pages_live_bytes_test()
     num_cells = 2^20
     held = [Ref(i) for i in 1:num_cells]
     GC.gc(false)
     GC.gc(false)
     live = pool_live_bytes()
+    heap_live = Base.gc_live_bytes()
     for _ in 1:4
         GC.gc(false)
         @test abs(pool_live_bytes() - live) < 2^20
@@ -276,6 +277,7 @@ function old_pages_live_bytes_test()
     held = nothing
     GC.gc(true); GC.gc(true)
     @test pool_live_bytes() < live - sizeof(Int) * num_cells
+    @test Base.gc_live_bytes() < heap_live - 2 * sizeof(Int) * num_cells
 end
 
 # Fill `range` of `cells` with new cells, each with finalizer `finalize` unless it is `nothing`.
