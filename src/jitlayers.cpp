@@ -2262,6 +2262,9 @@ void JuliaOJIT::publishCIs(ArrayRef<jl_code_instance_t *> CIs, bool Wait)
         if (P)
             P->set_value();
     };
+    std::optional<JuliaTaskDispatcher::cooperative_scope> Scope;
+    if (Wait)
+        Scope.emplace();
     ES.lookup(LookupKind::Static, orc::makeJITDylibSearchOrder(ArrayRef(&JD)),
               std::move(Exports), SymbolState::Ready, std::move(Callback),
               NoDependenciesToRegister);

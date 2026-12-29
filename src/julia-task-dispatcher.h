@@ -1,5 +1,7 @@
 // This file is a part of Julia. License is MIT: https://julialang.org/license
 
+#include <thread>
+
 namespace {
 
 using namespace llvm::orc;
@@ -30,13 +32,26 @@ struct JuliaTaskDispatcher : public TaskDispatcher {
     void work_until(future_base &F) JL_CANSAFEPOINT;
 
 protected:
-  void process_tasks(jl_unique_gcsafe_lock &Lock) JL_CANSAFEPOINT_ENTER_LEAVE;
+  /// Run queued tasks until `take_task` has none for this thread, which waits for F if given.
+  void process_tasks(jl_unique_gcsafe_lock &Lock, const future_base *F = nullptr) JL_CANSAFEPOINT_ENTER_LEAVE;
 
 private:
-  /// C++ does not support non-static thread_local variables, so this needs to
-  /// store both the task and the associated dispatcher queue so that shutdown
-  /// can wait for the correct tasks to finish.
-  SmallVector<std::unique_ptr<Task>> TaskQueue;
+  /// A task, and the thread that asked for it.
+  struct OwnedTask {
+    std::unique_ptr<Task> T;
+    std::thread::id Owner;
+  };
+  OwnedTask take_task(const future_base *F) JL_NOTSAFEPOINT;
+
+  /// Compiles (`MaterializationTask`s) can each take seconds.
+  SmallVector<OwnedTask> CompileQueue;
+  /// Everything else is short: it carries on with a link or hands over the result of a lookup.
+  SmallVector<OwnedTask> ShortQueue;
+  /// The owners of the compiles that run now, and the number of short tasks that do.
+  SmallVector<std::thread::id> RunningCompiles;
+  size_t RunningShort = 0;
+  /// The owner of the task that this thread runs, which also owns the tasks that it dispatches.
+  static inline thread_local std::thread::id RunningOwner;
   std::mutex DispatchMutex;
   std::condition_variable WorkFinishedCV;
   /// Track whether the current thread is inside work_until/process_tasks.
@@ -45,6 +60,10 @@ private:
   static inline thread_local bool InCooperativeContext = false;
 
 public:
+  /// Queue the tasks that this thread dispatches in the scope instead of running them inline. Only
+  /// for a scope that ends with a wait for a future, which runs them: without this, the first task
+  /// would run inline, and it would then drain the queue of every other thread's compiles.
+  class cooperative_scope;
 
 /// @name ORC Promise/Future Classes
 ///
@@ -363,6 +382,17 @@ struct dispatcher_sigdefer_guard {
   }
 };
 
+class JuliaTaskDispatcher::cooperative_scope {
+  // an exception thrown out of the scope would leave the thread marked
+  dispatcher_sigdefer_guard defer;
+  bool WasCooperative;
+public:
+  cooperative_scope() JL_NOTSAFEPOINT : WasCooperative(InCooperativeContext) { InCooperativeContext = true; }
+  ~cooperative_scope() JL_NOTSAFEPOINT { InCooperativeContext = WasCooperative; }
+  cooperative_scope(const cooperative_scope &) = delete;
+  cooperative_scope &operator=(const cooperative_scope &) = delete;
+};
+
 // not analyzed, since it cannot represent moving the gc-safe region into the lock (the moved-from
 // region's destructor looks like a second gc_safe_leave)
 void JuliaTaskDispatcher::dispatch(std::unique_ptr<Task> T) JL_NO_SAFEPOINT_ANALYSIS { // NOLINT(julia-first-decl-annotations)
@@ -388,7 +418,9 @@ void JuliaTaskDispatcher::dispatch(std::unique_ptr<Task> T) JL_NO_SAFEPOINT_ANAL
   }
   {
     std::unique_lock Lock{DispatchMutex};
-    TaskQueue.push_back(std::move(T));
+    auto Owner = RunningOwner == std::thread::id() ? std::this_thread::get_id() : RunningOwner;
+    auto &Queue = isa<MaterializationTask>(*T) ? CompileQueue : ShortQueue;
+    Queue.push_back({std::move(T), Owner});
     WorkFinishedCV.notify_all();
   }
 }
@@ -398,34 +430,79 @@ void JuliaTaskDispatcher::shutdown() {
 }
 
 void JuliaTaskDispatcher::work_until(future_base &F) {
-  bool WasCooperative = InCooperativeContext;
-  InCooperativeContext = true;
-  dispatcher_sigdefer_guard defer;
+  assert(RunningOwner == std::thread::id() && "a task must not wait for a future");
+  cooperative_scope Scope;
   jl_unique_gcsafe_lock Lock{DispatchMutex};
   while (!F.ready()) {
-    process_tasks(Lock);
+    process_tasks(Lock, &F);
 
     // Check if our future is now ready
     if (F.ready())
       break;
 
-    // If we get here, our queue is empty but the future isn't ready
+    // If we get here, there is no task for us but the future isn't ready
     // We need to wait for other threads to finish work that should complete our
     // future
     Lock.wait(WorkFinishedCV);
   }
-  InCooperativeContext = WasCooperative;
+}
+
+/// The next task for this thread, or none. With F, a thread that waits for F asks.
+///
+/// Its own tasks come first. They are what F needs, unless F needs a function that another thread
+/// asked for, and a thread that leaves them to others waits for those as well. Of its own tasks,
+/// the short ones come first, so that links finish and give back their memory before more start.
+JuliaTaskDispatcher::OwnedTask JuliaTaskDispatcher::take_task(const future_base *F) {
+  auto Self = std::this_thread::get_id();
+  auto take = [](SmallVectorImpl<OwnedTask> &Queue, SmallVectorImpl<OwnedTask>::iterator It) JL_NOTSAFEPOINT {
+    auto Taken = std::move(*It);
+    Queue.erase(It);
+    return Taken;
+  };
+  auto last_own = [&](SmallVectorImpl<OwnedTask> &Queue) JL_NOTSAFEPOINT {
+    auto It = find_if(reverse(Queue), [&](const OwnedTask &Q) JL_NOTSAFEPOINT { return Q.Owner == Self; });
+    return It == Queue.rend() ? Queue.end() : std::prev(It.base());
+  };
+  if (auto It = last_own(ShortQueue); It != ShortQueue.end())
+    return take(ShortQueue, It);
+  // Tasks that are left when F is ready belong to other threads, or nobody waits for them.
+  if (F && F->ready())
+    return {};
+  if (auto It = last_own(CompileQueue); It != CompileQueue.end())
+    return take(CompileQueue, It);
+  // F may need a task of another thread, which may have returned without it or be busy.
+  if (!ShortQueue.empty())
+    return ShortQueue.pop_back_val();
+  // A compile can take much longer than what F still needs. So start none for another thread while
+  // a running task may be about to make F ready, and look again when that task is done.
+  if (CompileQueue.empty() || (F && (RunningShort || is_contained(RunningCompiles, Self))))
+    return {};
+  return CompileQueue.pop_back_val();
 }
 
 // not analyzed, since it cannot represent the native unlock (normally implies a notsafepoint_leave)
-void JuliaTaskDispatcher::process_tasks(jl_unique_gcsafe_lock &Lock) JL_NO_SAFEPOINT_ANALYSIS {
-    while (!TaskQueue.empty()) {
-        auto T = TaskQueue.pop_back_val();
+void JuliaTaskDispatcher::process_tasks(jl_unique_gcsafe_lock &Lock, const future_base *F) JL_NO_SAFEPOINT_ANALYSIS {
+    while (true) {
+        auto [T, Owner] = take_task(F);
+        if (!T)
+            return;
+        bool IsCompile = isa<MaterializationTask>(*T);
+        if (IsCompile)
+            RunningCompiles.push_back(Owner);
+        else
+            RunningShort++;
 
         Lock.native.unlock();
+        auto OuterOwner = std::exchange(RunningOwner, Owner);
         T->run(); // n.b. JL_CANCALLBACK
+        T.reset();
+        RunningOwner = OuterOwner;
         Lock.native.lock();
 
+        if (IsCompile)
+            RunningCompiles.erase(find(RunningCompiles, Owner));
+        else
+            RunningShort--;
         WorkFinishedCV.notify_all();
     }
 }
@@ -450,6 +527,7 @@ safelookup(ExecutionSession &ES,
   auto NotifyComplete = [PromisedResult = PromisedFuture.get_promise()](Expected<SymbolMap> R) {
     PromisedResult.set_value(std::move(R));
   };
+  JuliaTaskDispatcher::cooperative_scope Scope;
   ES.lookup(K, SearchOrder, std::move(Symbols), RequiredState,
         std::move(NotifyComplete), RegisterDependencies);
   return PromisedFuture.get(static_cast<JuliaTaskDispatcher&>(ES.getExecutorProcessControl().getDispatcher()));
