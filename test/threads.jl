@@ -763,12 +763,93 @@ end
     for n in (4000, 8000, 16000)
         cmd = `$(Base.julia_cmd()) --depwarn=error --rr-detach --startup-file=no --threads=2 -e $program $n`
         # without the objcache, which would skip LLVM after the first run
-        output = read(pipeline(addenv(cmd, "JULIA_OBJCACHE" => "0"); stderr), String)
-        small_time, big_remaining = parse.(Float64, split(output))
+        cmd = addenv(cmd, "JULIA_OBJCACHE" => "0")
+        buf = IOBuffer()
+        proc = run(pipeline(cmd; stdout=buf, stderr); wait=false)
+        t = Timer(300) do _
+            kill(proc, Base.SIGKILL)
+        end
+        @test success(proc)
+        close(t)
+        small_time, big_remaining = parse.(Float64, split(String(take!(buf))))
         big_remaining > 1 && break
     end
     @test big_remaining > 1
     @test small_time < big_remaining / 4
+end
+
+@testset "a small function does not wait for the functions that another thread compiles" begin
+    # One thread compiles a function with 40 callees, each a module of its own. A thread that
+    # needs a small function meanwhile should compile that one and go on, without first
+    # helping with the callees until none is left.
+    program = raw"""
+        # a long chain of dependent operations: quick to infer, slow for LLVM
+        function define_callee(name, n)
+            body = Expr(:block)
+            for i in 1:n
+                push!(body.args, :(x = x * $(i % 7 + 3) + y))
+                push!(body.args, :(y = xor(y, x >> $(i % 13 + 1))))
+            end
+            push!(body.args, :(return x + y))
+            @eval @noinline $name(x::Int, y::Int) = $body
+        end
+        callees = [Symbol(:callee, k) for k in 1:40]
+        foreach(name -> define_callee(name, parse(Int, ARGS[1])), callees)
+        @eval root(x::Int, y::Int) = +($([:($name(x, y)) for name in callees]...))
+        for k in 1:10
+            @eval $(Symbol(:small, k))(x::Int) = $(2k + 1) * x + $k
+        end
+        # wait without yielding, so that the task runs on the other thread; by the clock,
+        # since a short sleep can take much longer than asked for
+        function pause(seconds)
+            t_end = time() + seconds
+            while time() < t_end
+                GC.safepoint()
+                Libc.systemsleep(0.001)
+            end
+        end
+        function main()
+            mi = Base.method_instance((typeof(root), Int, Int))
+            root_done = Threads.Atomic{Float64}(0.0)
+            tb = Threads.@spawn begin
+                Base.invokelatest(root, 1, 2)
+                root_done[] = time()
+                Threads.threadid()
+            end
+            # until `root` and its callees have been handed to the JIT
+            while !(isdefined(mi, :cache) && mi.cache.invoke != C_NULL)
+                pause(0.001)
+            end
+            small_start = time()
+            # the callees are queued once `root` is linked, so spread the small functions
+            small_time = maximum(1:10) do k
+                pause(0.03)
+                @elapsed Base.invokelatest(getglobal(@__MODULE__, Symbol(:small, k)), 1)
+            end
+            Threads.threadid() == fetch(tb) && error("compiled on the main thread")
+            println(small_time, " ", root_done[] - small_start)
+        end
+        main()
+    """
+    # how long the callees take depends on the machine, so grow them until they are slow
+    # enough to tell whether a small function waited for them
+    local small_time, root_remaining
+    for n in (200, 400, 800)
+        cmd = `$(Base.julia_cmd()) --depwarn=error --rr-detach --startup-file=no --threads=2 -e $program $n`
+        # without the objcache, which would skip LLVM after the first run
+        cmd = addenv(cmd, "JULIA_OBJCACHE" => "0")
+        buf = IOBuffer()
+        proc = run(pipeline(cmd; stdout=buf, stderr); wait=false)
+        t = Timer(300) do _
+            kill(proc, Base.SIGKILL)
+        end
+        @test success(proc)
+        close(t)
+        small_time, root_remaining = parse.(Float64, split(String(take!(buf))))
+        root_remaining > 1 && break
+    end
+    @test root_remaining > 1
+    @test small_time < root_remaining / 4
 end
 
 @testset "--timeout-for-safepoint-straggler command-line flag" begin
