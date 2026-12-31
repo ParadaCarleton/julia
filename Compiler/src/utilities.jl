@@ -85,7 +85,14 @@ function get_staged(mi::MethodInstance, world::UInt)
     cache_ci = (mi.def::Method).generator isa Core.CachedGenerator ?
         RefValue{CodeInstance}() : nothing
     try
-        return call_get_staged(mi, world, cache_ci)
+        src = call_get_staged(mi, world, cache_ci)
+        if src.max_world == typemax(UInt) && !(src.edges === nothing || isempty(src.edges))
+            # The generator looked something up in `world`. Its edges report the changes that
+            # come after they are stored, so the code holds for certain in `world` alone.
+            # Inference opens it if `world` is still the newest one when it is done.
+            src.max_world = world
+        end
+        return src
     catch # user code might throw errors – ignore them
         return nothing
     end

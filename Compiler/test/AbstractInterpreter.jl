@@ -878,24 +878,36 @@ let world = Base.get_world_counter()
     @test ci.max_world == world
 end
 
-looked_up_callee(x::Any) = 5
-looked_up_callee(x::Int) = 2
-const looked_up_method = which(looked_up_callee, Tuple{Int})
-function looked_up_generator(world::UInt, source, self, _)
-    match = Base._which(Tuple{typeof(looked_up_callee),Int}; world)
-    answer = match.method === looked_up_method ? 2 : 5
+changed_during_lookup(x::Any) = 5
+changed_during_lookup(x::Int) = 2
+changed_before_lookup(x::Any) = 5
+changed_before_lookup(x::Int) = 2
+function looked_up_generator(world::UInt, source, self, callee, x)
+    match = Base._which(Tuple{callee,x}; world)
+    answer = match.method.sig === Tuple{callee,Int} ? 2 : 5
     # Stands in for another thread that deletes the method while the generator runs.
-    answer == 2 && ccall(:jl_method_table_disable, Cvoid, (Any,), looked_up_method)
-    src = Core.GeneratedFunctionStub(identity, Core.svec(:self, :x), Core.svec())(world, source, answer)
+    answer == 2 && callee === typeof(changed_during_lookup) &&
+        ccall(:jl_method_table_disable, Cvoid, (Any,), match.method)
+    src = Core.GeneratedFunctionStub(identity, Core.svec(:self, :callee, :x), Core.svec())(world, source, answer)
     src.edges = Core.svec(Base.specialize_method(match))
     src.min_world = world
     return src
 end
-@eval function looked_up_generated(x)
+@eval function looked_up_generated(callee, x)
     $(Expr(:meta, :generated_only))
     $(Expr(:meta, :generated, looked_up_generator))
 end
-# Each call runs in the newest world at its start.
-@test looked_up_generated(1) == 2
-@test looked_up_generated(1) == looked_up_callee(1) == 5
-@test Base.method_instance(looked_up_generated, (Int,)).cache.max_world == typemax(UInt)
+let before = Base.get_world_counter(), callee = changed_during_lookup
+    @test looked_up_generated(callee, 1) == 2
+    @test Base.get_world_counter() == before + 1
+    @test @invokelatest(looked_up_generated(callee, 1)) == @invokelatest(callee(1)) == 5
+end
+# A task that began before the deletion is the first to run the generator.
+let before = Base.get_world_counter(), callee = changed_before_lookup
+    Base.delete_method(which(callee, (Int,)))
+    @test Base.invoke_in_world(before, looked_up_generated, callee, 1) == 2
+    @test @invokelatest(looked_up_generated(callee, 1)) == @invokelatest(callee(1)) == 5
+    # The answer from the newest world stays in use.
+    mi = Base.method_instance(looked_up_generated, (typeof(callee), Int))
+    @test mi.cache.max_world == typemax(UInt)
+end
