@@ -877,3 +877,25 @@ let world = Base.get_world_counter()
     @test Base.get_world_counter() == world + 1
     @test ci.max_world == world
 end
+
+looked_up_callee(x::Any) = 5
+looked_up_callee(x::Int) = 2
+const looked_up_method = which(looked_up_callee, Tuple{Int})
+function looked_up_generator(world::UInt, source, self, _)
+    match = Base._which(Tuple{typeof(looked_up_callee),Int}; world)
+    answer = match.method === looked_up_method ? 2 : 5
+    # Stands in for another thread that deletes the method while the generator runs.
+    answer == 2 && ccall(:jl_method_table_disable, Cvoid, (Any,), looked_up_method)
+    src = Core.GeneratedFunctionStub(identity, Core.svec(:self, :x), Core.svec())(world, source, answer)
+    src.edges = Core.svec(Base.specialize_method(match))
+    src.min_world = world
+    return src
+end
+@eval function looked_up_generated(x)
+    $(Expr(:meta, :generated_only))
+    $(Expr(:meta, :generated, looked_up_generator))
+end
+# Each call runs in the newest world at its start.
+@test looked_up_generated(1) == 2
+@test looked_up_generated(1) == looked_up_callee(1) == 5
+@test Base.method_instance(looked_up_generated, (Int,)).cache.max_world == typemax(UInt)

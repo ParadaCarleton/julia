@@ -708,8 +708,14 @@ function InferenceState(result::InferenceResult, cache_mode::UInt8, interp::Abst
     # prepare an InferenceState object for inferring lambda
     world = get_inference_world(interp)
     mi = result.linfo
+    newest_world = get_world_counter()
     src = retrieve_code_info(mi, world)
     src === nothing && return nothing
+    if src.max_world == typemax(UInt) && !(src.edges === nothing || isempty(src.edges))
+        # A generator looked something up. Its edges report the changes that come after they
+        # are stored, so the code holds for certain only up to the world before the lookup.
+        src.max_world = newest_world
+    end
     maybe_validate_code(mi, src, "lowered")
     return InferenceState(result, src, cache_mode, interp)
 end
