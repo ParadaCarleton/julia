@@ -393,36 +393,24 @@ public:
   cooperative_scope &operator=(const cooperative_scope &) = delete;
 };
 
-// not analyzed, since it cannot represent moving the gc-safe region into the lock (the moved-from
-// region's destructor looks like a second gc_safe_leave)
-void JuliaTaskDispatcher::dispatch(std::unique_ptr<Task> T) JL_NO_SAFEPOINT_ANALYSIS { // NOLINT(julia-first-decl-annotations)
+void JuliaTaskDispatcher::dispatch(std::unique_ptr<Task> T) {
+  auto &Queue = isa<MaterializationTask>(*T) ? CompileQueue : ShortQueue;
   if (!InCooperativeContext) {
-    // Not inside work_until/process_tasks — run inline to prevent deadlock
+    // Not inside work_until/process_tasks: finish the task before returning, to prevent deadlock
     // with callers that block on std::future (e.g. LocalTrampolinePool::reenter).
-    // Mark the inline run as cooperative so any nested dispatch() queues
-    // instead of recursing on the C stack, then drain the queue so any
-    // continuations that fulfill the caller's std::future can fire before
-    // we return.
-    InCooperativeContext = true;
-    {
-      dispatcher_sigdefer_guard defer;
-      // GC-safe, as in process_tasks: LLVM can take seconds on a large module, and every
-      // other thread would wait for it to collect garbage
-      jl_gcsafe_region GCSafe;
-      T->run(); // n.b. JL_CANCALLBACK
-      jl_unique_gcsafe_lock Lock{DispatchMutex, std::move(GCSafe)};
-      process_tasks(Lock);
-    }
-    InCooperativeContext = false;
+    // The scope makes any nested dispatch() queue instead of recursing on the C stack, and
+    // process_tasks drains the queue, so any continuations that fulfill the caller's std::future
+    // can fire before we return.
+    cooperative_scope Scope;
+    jl_unique_gcsafe_lock Lock{DispatchMutex};
+    Queue.push_back({std::move(T), std::this_thread::get_id()});
+    process_tasks(Lock);
     return;
   }
-  {
-    std::unique_lock Lock{DispatchMutex};
-    auto Owner = RunningOwner == std::thread::id() ? std::this_thread::get_id() : RunningOwner;
-    auto &Queue = isa<MaterializationTask>(*T) ? CompileQueue : ShortQueue;
-    Queue.push_back({std::move(T), Owner});
-    WorkFinishedCV.notify_all();
-  }
+  std::unique_lock Lock{DispatchMutex};
+  auto Owner = RunningOwner == std::thread::id() ? std::this_thread::get_id() : RunningOwner;
+  Queue.push_back({std::move(T), Owner});
+  WorkFinishedCV.notify_all();
 }
 
 void JuliaTaskDispatcher::shutdown() {
