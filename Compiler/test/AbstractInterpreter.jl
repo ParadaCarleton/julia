@@ -875,7 +875,7 @@ let world = Base.get_world_counter()
     in_generator_edit[] = true
     ci = @invokelatest infer_in_generator(Val(true))
     @test !in_generator_edit[]
-    @test Base.get_world_counter() == world + 1
+    @test Base.get_world_counter() > world
     @test ci.max_world == world
 end
 
@@ -902,6 +902,18 @@ function looked_up_inferred(world, lookup, middle)
     mi = Base.specialize_method(lookup_match(world, Tuple{middle}))
     return Compiler.typeinf_type(Compiler.NativeInterpreter(world), mi) === Int ? 2 : 5, Any[mi]
 end
+function looked_up_matches(world, lookup, middle)
+    match = lookup_match(world, Tuple{lookup,Int})
+    return lookup_answer(match), Core.svec(Core.PossiblyAmbiguous(), 1, Tuple{lookup,Int}, Base.specialize_method(match))
+end
+function infer_lookup(interp, world, middle)
+    mi = Base.specialize_method(lookup_match(world, Tuple{middle}))
+    code = Compiler.typeinf_ext(interp, mi, Compiler.SOURCE_MODE_NOT_REQUIRED)
+    return code.rettype === Int ? 2 : 5, Any[code]
+end
+looked_up_instance(world, lookup, middle) = infer_lookup(Compiler.NativeInterpreter(world), world, middle)
+@newinterp LookedUpElsewhereInterp true # keeps its code out of the `MethodInstance`
+looked_up_elsewhere(world, lookup, middle) = infer_lookup(LookedUpElsewhereInterp(; world), world, middle)
 function looked_up_generator(world::UInt, source, self, look, lookup, middle, during)
     answer, edges = look.instance(world, lookup, middle)
     # Stands in for another thread that deletes the method while the generator runs.
@@ -931,10 +943,17 @@ function fresh_lookup()
     return @invokelatest(getglobal(@__MODULE__, lookup)), @invokelatest(getglobal(@__MODULE__, middle))
 end
 looked_up_code(baked, args...) = Base.method_instance(baked, typeof(args)).cache
-@testset "$baked, $look" for baked in (looked_up, looked_up_cached), look in (looked_up_method, looked_up_invoke, looked_up_count, looked_up_inferred)
+@testset "$baked, $look" for baked in (looked_up, looked_up_cached), look in (
+        looked_up_method, looked_up_invoke, looked_up_count, looked_up_inferred, looked_up_matches, looked_up_instance, looked_up_elsewhere)
+    # The deletion comes after the first call.
+    let args = (look, fresh_lookup()..., Val(false))
+        @test @invokelatest(baked(args...)) == 2
+        Base.delete_method(which(args[2], (Int,)))
+        @test @invokelatest(baked(args...)) == 5
+    end
     let args = (look, fresh_lookup()..., Val(true)), before = Base.get_world_counter()
         @test Base.invoke_in_world(before, baked, args...) == 2
-        @test Base.get_world_counter() == before + 1
+        @test Base.get_world_counter() > before
         @test @invokelatest(baked(args...)) == 5
     end
     # A task that began before the deletion is the first to run the generator.

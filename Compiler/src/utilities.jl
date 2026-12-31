@@ -122,6 +122,10 @@ function last_world_of_edges(edges::SimpleVector, world::UInt)
         end
         last_world = min(last_world, max_world(valid_worlds))
     end
+    for edge in edges
+        # An interpreter with a cache of its own keeps this code out of the `MethodInstance`.
+        edge isa CodeInstance && (last_world = min(last_world, edge.max_world))
+    end
     return max(last_world, world)
 end
 
