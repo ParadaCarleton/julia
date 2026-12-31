@@ -976,6 +976,7 @@ void JLJITLinkMemoryManager::allocate(const jitlink::JITLinkDylib *JD,
     {
         std::unique_lock Lock{Mutex};
         Blocks = &unusedBlocks();
+        Blocks->InUse = true;
         for (auto &[AG, Seg] : BL.segments()) {
             if (AG.getMemLifetime() == orc::MemLifetime::NoAlloc)
                 continue;
@@ -997,11 +998,11 @@ void JLJITLinkMemoryManager::allocate(const jitlink::JITLinkDylib *JD,
             Seg.Addr = orc::ExecutorAddr::fromPtr(Alloc.rt_addr);
             Seg.WorkingMem = (char *)Alloc.wr_addr;
         }
+    }
 
-        if (auto Err = BL.apply())
-            return OnAllocated(std::move(Err));
-
-        Blocks->InUse = true;
+    if (auto Err = BL.apply()) {
+        abandon(*Blocks);
+        return OnAllocated(std::move(Err));
     }
 
     OnAllocated(std::make_unique<InFlightAlloc>(*this, *Blocks, G, std::move(ROAllocs),
