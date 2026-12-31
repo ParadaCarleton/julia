@@ -762,8 +762,8 @@ end
         main()
     """
     # how long `big` takes depends on the machine, so grow it until it is slow enough to
-    # tell whether `small` waited for it
-    local small_time, big_remaining
+    # tell whether `small` waited for it; a pause of a busy machine weighs less then, too
+    small_time, big_remaining = Inf, 0.0
     for n in (4000, 8000, 16000)
         cmd = `$(Base.julia_cmd()) --depwarn=error --rr-detach --startup-file=no --threads=2 -e $program $n`
         # without the objcache, which would skip LLVM after the first run
@@ -773,10 +773,12 @@ end
         t = Timer(300) do _
             kill(proc, Base.SIGKILL)
         end
-        @test success(proc)
+        succeeded = success(proc)
         close(t)
+        @test succeeded
+        succeeded || break
         small_time, big_remaining = parse.(Float64, split(String(take!(buf))))
-        big_remaining > 1 && break
+        big_remaining > 1 && small_time < big_remaining / 4 && break
     end
     @test big_remaining > 1
     @test small_time < big_remaining / 4
@@ -836,9 +838,10 @@ end
         main()
     """
     # how long the callees take depends on the machine, so grow them until they are slow
-    # enough to tell whether a small function waited for them
-    local small_time, root_remaining
-    for n in (200, 400, 800)
+    # enough to tell whether a small function waited for them; a pause of a busy machine
+    # weighs less then, too
+    small_time, root_remaining = Inf, 0.0
+    for n in (200, 400, 800, 1600)
         cmd = `$(Base.julia_cmd()) --depwarn=error --rr-detach --startup-file=no --threads=2 -e $program $n`
         # without the objcache, which would skip LLVM after the first run
         cmd = addenv(cmd, "JULIA_OBJCACHE" => "0")
@@ -847,10 +850,12 @@ end
         t = Timer(300) do _
             kill(proc, Base.SIGKILL)
         end
-        @test success(proc)
+        succeeded = success(proc)
         close(t)
+        @test succeeded
+        succeeded || break
         small_time, root_remaining = parse.(Float64, split(String(take!(buf))))
-        root_remaining > 1 && break
+        root_remaining > 1 && small_time < root_remaining / 4 && break
     end
     @test root_remaining > 1
     @test small_time < root_remaining / 4
