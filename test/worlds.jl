@@ -937,4 +937,24 @@ module NotInferred
     # Each call runs in the newest world at its start.
     @test generated(1) == 2
     @test generated(1) == callee(1) == 5
+
+    unrelated(x::Int) = 1
+    const unrelated_method = Ref{Union{Method,Nothing}}(which(unrelated, Tuple{Int}))
+    function edgeless_generator(world::UInt, source, self, _)
+        # A change on another thread does not end code that depends on nothing.
+        method = unrelated_method[]
+        unrelated_method[] = nothing
+        method === nothing || ccall(:jl_method_table_disable, Cvoid, (Any,), method)
+        src = Core.GeneratedFunctionStub(identity, Core.svec(:self, :x), Core.svec())(world, source, :x)
+        src.edges = nothing
+        src.min_world = 1
+        return src
+    end
+    @eval function edgeless(x)
+        $(Expr(:meta, :generated_only))
+        $(Expr(:meta, :generated, edgeless_generator))
+    end
+    @test edgeless(1) == 1
+    @test unrelated_method[] === nothing
+    @test Base.method_instance(edgeless, (Int,)).cache.max_world == typemax(UInt)
 end

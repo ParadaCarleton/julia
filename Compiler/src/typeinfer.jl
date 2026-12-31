@@ -289,7 +289,8 @@ function finish!(interp::AbstractInterpreter, mi::MethodInstance, ci::CodeInstan
     const_flags = 0x0
     ipo_effects = zero(UInt32)
     min_world = src.min_world
-    max_world = min(src.max_world, validation_world)
+    # Code without edges depends on nothing that a newer world could have changed.
+    max_world = isempty(edges) ? src.max_world : min(src.max_world, validation_world)
     unique_backedges = false
     if max_world == validation_world
         # if we can record all of the backedges in the global reverse-cache,

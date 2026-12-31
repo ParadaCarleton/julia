@@ -779,7 +779,7 @@ JL_DLLEXPORT void jl_fill_codeinst(
     codeinst->time_infer_self = julia_double_to_half(time_infer_self);
     jl_atomic_store_relaxed(&codeinst->ipo_purity_bits, effects);
     jl_gc_write_atomic(codeinst, codeinst->debuginfo, jl_debuginfo_t, di, relaxed);
-    jl_gc_write_atomic(codeinst, codeinst->edges, jl_svec_t, edges, relaxed);
+    jl_gc_write_atomic(codeinst, codeinst->edges, jl_svec_t, edges, release); // an invalidation on another thread may read them at once
     if ((const_flags & 1) != 0) {
         // TODO: may want to follow ordering restrictions here (see jitlayers.cpp)
         assert(const_flags & 2);
@@ -2217,7 +2217,7 @@ JL_DLLEXPORT void jl_promote_cis_to_current(jl_code_instance_t **cis, size_t n, 
             if (jl_atomic_load_relaxed(&current_ci->max_world) != validated_world)
                 continue;
             jl_atomic_store_relaxed(&current_ci->max_world, ~(size_t)0);
-            jl_svec_t *edges = jl_atomic_load_relaxed(&current_ci->edges);
+            jl_svec_t *edges = jl_atomic_load_acquire(&current_ci->edges);
             for (size_t i = 0; i < jl_svec_len(edges); i++) {
                 jl_value_t *edge = jl_svecref(edges, i);
                 if (!jl_is_code_instance(edge))
@@ -2527,7 +2527,7 @@ static void _invalidate_backedges(jl_method_instance_t *replaced_mi, jl_code_ins
         if (replaced_ci) {
             // If we're invalidating a particular codeinstance, only invalidate
             // this backedge it actually has an edge for our codeinstance.
-            jl_svec_t *edges = jl_atomic_load_relaxed(&replaced->edges);
+            jl_svec_t *edges = jl_atomic_load_acquire(&replaced->edges);
             // Inference on another thread stores the backedges of a new codeinstance before its
             // edges. Assume that it has the edge. Its worlds are not set yet either, and it will
             // not be promoted past the world that this invalidation ends.
@@ -2643,7 +2643,7 @@ static int _invalidate_dispatch_backedges(jl_method_instance_t *mi, jl_value_t *
         if (replaced_edge && invokeTypes == NULL && ambig) {
             // the new method only makes calls to `mi` ambiguous: avoid the invalidation
             // if every edge from `caller` to `mi` is marked as possibly ambiguous
-            jl_svec_t *edges = jl_atomic_load_relaxed(&caller->edges);
+            jl_svec_t *edges = jl_atomic_load_acquire(&caller->edges);
             if (edges == NULL) // not stored yet, see `_invalidate_backedges`
                 goto must_invalidate;
             size_t nedges = jl_svec_len(edges);
