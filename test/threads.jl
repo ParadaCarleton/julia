@@ -701,7 +701,7 @@ end
     # `big` has to be still compiling when `small` is, for long enough to tell whether
     # `small` waited for it; how long it takes depends on the machine, so grow it until
     # it is slow enough
-    local small_time, big_remaining, output
+    small_time, big_remaining, output = Inf, 0.0, ""
     for n in (4000, 8000, 16000)
         # without the objcache, which would skip LLVM after the first run
         cmd = `$(Base.julia_cmd()) --depwarn=error --rr-detach --startup-file=no --threads=3 -e $program $n`
@@ -711,9 +711,11 @@ end
         t = Timer(300) do _
             kill(proc, Base.SIGKILL)
         end
-        @test success(proc)
+        ok = success(proc)
         close(t)
+        @test ok
         output = "n=$n: " * String(take!(buf))
+        ok || break
         small_time, big_remaining = parse.(Float64, split(output)[2:3])
         big_remaining > 1 && break
     end
