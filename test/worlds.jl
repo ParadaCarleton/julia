@@ -901,3 +901,40 @@ let middle = Base.method_instance(unfinished_middle, ()), caller = Base.method_i
     Base.Compiler.engine_reject(Base.Compiler.NativeInterpreter(), unfinished)
     @test @invokelatest(unfinished_caller()) == 2
 end
+
+unfinished_ambiguous(x::Int, y) = 1
+unfinished_ambiguous_caller() = unfinished_ambiguous(1, 1)
+@test unfinished_ambiguous_caller() == 1
+let callee = Base.method_instance(unfinished_ambiguous, (Int, Int)), caller = Base.method_instance(unfinished_ambiguous_caller, ())
+    # As above, for a new method that only makes a call ambiguous.
+    unfinished = Base.Compiler.engine_reserve(caller, :unfinished)
+    Base.Compiler.add_backedge!(unfinished, nothing, callee)
+    @eval unfinished_ambiguous(x, y::Int) = 2
+    Base.Compiler.engine_reject(Base.Compiler.NativeInterpreter(), unfinished)
+    @test_throws MethodError @invokelatest(unfinished_ambiguous_caller())
+end
+
+module NotInferred
+    using Test
+    Base.Experimental.@compiler_options infer=no
+    callee(x::Any) = 5
+    callee(x::Int) = 2
+    const special = which(callee, Tuple{Int})
+    function generator(world::UInt, source, self, _)
+        match = Base._which(Tuple{typeof(callee),Int}; world)
+        answer = match.method === special ? 2 : 5
+        # Stands in for another thread that deletes the method while the generator runs.
+        answer == 2 && ccall(:jl_method_table_disable, Cvoid, (Any,), special)
+        src = Core.GeneratedFunctionStub(identity, Core.svec(:self, :x), Core.svec())(world, source, answer)
+        src.edges = Core.svec(Base.specialize_method(match))
+        src.min_world = world
+        return src
+    end
+    @eval function generated(x)
+        $(Expr(:meta, :generated_only))
+        $(Expr(:meta, :generated, generator))
+    end
+    # Each call runs in the newest world at its start.
+    @test generated(1) == 2
+    @test generated(1) == callee(1) == 5
+end
