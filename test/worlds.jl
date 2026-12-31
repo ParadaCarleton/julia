@@ -885,3 +885,19 @@ let (match, worlds) = Core.Compiler._findsup(Tuple{typeof(ambigpair_f), Int, Int
     @test match === nothing
     @test worlds.min_world > wc_ambigpair
 end
+
+unfinished_callee() = 1
+unfinished_middle() = @noinline unfinished_callee()
+unfinished_caller() = @noinline unfinished_middle()
+@test unfinished_middle() == 1
+let middle = Base.method_instance(unfinished_middle, ()), caller = Base.method_instance(unfinished_caller, ())
+    # Inference stores the backedges of a new `CodeInstance` before its edges. A method can
+    # change on another thread between the two.
+    unfinished = Base.Compiler.engine_reserve(caller, :unfinished)
+    Base.Compiler.add_backedge!(unfinished, nothing, middle)
+    @test !isdefined(unfinished, :edges)
+    @eval unfinished_callee() = 2 # invalidates `middle`, which has the unfinished caller
+    @test middle.cache.max_world < Base.get_world_counter()
+    Base.Compiler.engine_reject(Base.Compiler.NativeInterpreter(), unfinished)
+    @test @invokelatest(unfinished_caller()) == 2
+end

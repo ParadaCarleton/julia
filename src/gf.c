@@ -2528,6 +2528,11 @@ static void _invalidate_backedges(jl_method_instance_t *replaced_mi, jl_code_ins
             // If we're invalidating a particular codeinstance, only invalidate
             // this backedge it actually has an edge for our codeinstance.
             jl_svec_t *edges = jl_atomic_load_relaxed(&replaced->edges);
+            // Inference on another thread stores the backedges of a new codeinstance before its
+            // edges. Assume that it has the edge. Its worlds are not set yet either, and it will
+            // not be promoted past the world that this invalidation ends.
+            if (edges == NULL)
+                goto found;
             for (size_t j = 0; j < jl_svec_len(edges); ++j) {
                 jl_value_t *edge = jl_svecref(edges, j);
                 if (edge == (jl_value_t*)replaced_mi || edge == (jl_value_t*)replaced_ci)
@@ -2639,6 +2644,8 @@ static int _invalidate_dispatch_backedges(jl_method_instance_t *mi, jl_value_t *
             // the new method only makes calls to `mi` ambiguous: avoid the invalidation
             // if every edge from `caller` to `mi` is marked as possibly ambiguous
             jl_svec_t *edges = jl_atomic_load_relaxed(&caller->edges);
+            if (edges == NULL) // not stored yet, see `_invalidate_backedges`
+                goto must_invalidate;
             size_t nedges = jl_svec_len(edges);
             int found_ambig = 0;
             int edge_ambig = 0;
