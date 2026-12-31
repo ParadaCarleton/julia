@@ -487,7 +487,7 @@ jl_emit_codeinsts_to_jit_impl(jl_code_instance_t **codeinsts, jl_code_info_t **s
 
         if (!jl_emit_codeinst(out, codeinst, src)) { // contains safepoints
             JL_GC_POP();
-            return;
+            continue; // its callers in the other modules call it through its `invoke`
         }
 
         // contains safepoints

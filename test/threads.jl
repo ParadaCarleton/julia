@@ -856,6 +856,20 @@ end
     @test small_time < root_remaining / 4
 end
 
+@testset "a function that cannot be compiled does not take others along" begin
+    program = raw"""
+        @noinline before(x::Int) = x + 1
+        # code generation throws an error for integer pointers under --depwarn=error
+        @noinline broken(x::Int) = Base.llvmcall("ret i64 %0", Int, Tuple{Ptr{Int}}, Ptr{Int}(x))
+        @noinline after(x::Int) = x + 2
+        root(x::Int) = before(x) + (x < 0 ? broken(x) : 0) + after(x)
+        is_compiled(f) = Base.method_instance(f, (Int,)).cache.invoke != C_NULL
+        print(root(1), " ", map(is_compiled, (before, broken, after, root)))
+    """
+    cmd = `$(Base.julia_cmd()) --depwarn=error --startup-file=no -e $program`
+    @test read(pipeline(cmd; stderr=devnull), String) == "5 (true, false, true, true)"
+end
+
 @testset "--timeout-for-safepoint-straggler command-line flag" begin
     program = "
         function main()
