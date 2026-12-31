@@ -22,7 +22,10 @@ typedef struct {
     size_t num_allocs;
 } jl_profile_allocs_raw_results_t;
 
+// Sample each allocation with probability `sample_rate`.
 JL_DLLEXPORT void jl_start_alloc_profile(double sample_rate);
+// Sample each allocation with probability `min(1, size / bytes_per_sample)`.
+JL_DLLEXPORT void jl_start_alloc_profile_by_size(double bytes_per_sample);
 JL_DLLEXPORT jl_profile_allocs_raw_results_t jl_fetch_alloc_profile(void);
 JL_DLLEXPORT void jl_stop_alloc_profile(void);
 JL_DLLEXPORT int jl_alloc_profile_is_running(void);
