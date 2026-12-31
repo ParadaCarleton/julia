@@ -901,6 +901,12 @@ JL_DLLEXPORT jl_code_info_t *jl_code_for_staged(jl_method_instance_t *mi JL_PROP
             // since enabling `needs_cache_for_correctness` is unsound in the presence of cache files
             uninferred = (jl_code_info_t*)jl_copy_ast((jl_value_t*)func);
             ci = jl_new_codeinst_for_uninferred(mi, uninferred);
+            // The backedges below report only the changes that come after them. Until they are
+            // stored, the code holds for certain only in the world that the generator looked in.
+            int has_edges = uninferred->edges != jl_nothing;
+            int opens = has_edges && uninferred->max_world == ~(size_t)0;
+            if (has_edges && uninferred->max_world > world)
+                jl_atomic_store_relaxed(&ci->max_world, world);
             jl_code_instance_t *cached_ci = jl_cache_uninferred(mi, cache_ci, world, ci);
             if (cached_ci != ci) {
                 func = (jl_code_info_t*)jl_copy_ast(jl_atomic_load_relaxed(&cached_ci->inferred));
@@ -936,6 +942,8 @@ JL_DLLEXPORT jl_code_info_t *jl_code_for_staged(jl_method_instance_t *mi JL_PROP
                             jl_method_instance_add_backedge((jl_method_instance_t*)ex, kind, ci);
                     }
                 }
+                if (opens)
+                    jl_promote_ci_to_current(ci, world);
             }
             if (cache)
                 *cache = cached_ci;

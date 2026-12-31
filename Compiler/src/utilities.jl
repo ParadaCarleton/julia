@@ -84,18 +84,73 @@ function get_staged(mi::MethodInstance, world::UInt)
     may_invoke_generator(mi) || return nothing
     cache_ci = (mi.def::Method).generator isa Core.CachedGenerator ?
         RefValue{CodeInstance}() : nothing
-    try
-        src = call_get_staged(mi, world, cache_ci)
-        if src.max_world == typemax(UInt) && !(src.edges === nothing || isempty(src.edges))
-            # The generator looked something up in `world`. Its edges report the changes that
-            # come after they are stored, so the code holds for certain in `world` alone.
-            # Inference opens it if `world` is still the newest one when it is done.
-            src.max_world = world
-        end
-        return src
+    src = try
+        call_get_staged(mi, world, cache_ci)
     catch # user code might throw errors – ignore them
         return nothing
     end
+    edges = src.edges
+    if src.max_world > world && !(edges === nothing || isempty(edges))
+        # The edges report only the changes that come after they are stored. Inference opens
+        # the code when it stores them, if no newer world has come.
+        src.max_world = min(src.max_world, last_world_of_edges(edges isa SimpleVector ? edges : Core.svec(edges...), world))
+    end
+    return src
+end
+
+"""
+    last_world_of_edges(edges::SimpleVector, world::UInt)
+
+Return the last world, up to the newest one, in which everything that a generator looked up in
+`world` and gave as its `edges` is still the same.
+
+A task in an old world may be the first to run a generator. A lookup that has changed since ends
+its answer there. If none has, the newer worlds can use the answer, so they need not compile it again.
+"""
+function last_world_of_edges(edges::SimpleVector, world::UInt)
+    last_world = get_world_counter()
+    for (invokesig, item) in ForwardToBackedgeIterator(edges)
+        last_world <= world && return world
+        if item isa Core.Binding
+            valid_worlds, _ = binding_access_range(item, WorldWithRange(world, WorldRange(world, world)), false)
+        elseif item isa MethodTable
+            result = _findall(invokesig, item, world, -1, true)
+            result === nothing && return world
+            valid_worlds = result.valid_worlds
+        else
+            valid_worlds = lookup_worlds(item::MethodInstance, invokesig, world)
+        end
+        last_world = min(last_world, max_world(valid_worlds))
+    end
+    return max(last_world, world)
+end
+
+"""
+    lookup_worlds(mi::MethodInstance, invokesig, world::UInt)
+
+Return the worlds in which a call that found `mi` in `world` still finds it, and its code from
+there holds. The generator may have used what inference knew about `mi`, which ends when a
+callee of `mi` changes.
+"""
+function lookup_worlds(mi::MethodInstance, @nospecialize(invokesig), world::UInt)
+    if invokesig === nothing
+        result = _findall(mi.specTypes, nothing, world, -1, true)
+        found = result !== nothing && any(match::MethodMatch -> match.method === mi.def, result.matches)
+        found || return WorldRange(world)
+        valid_worlds = result.valid_worlds
+    else
+        match, valid_worlds = _findsup(invokesig, nothing, world)
+        match !== nothing && match.method === mi.def || return WorldRange(world)
+    end
+    code = isdefined(mi, :cache) ? mi.cache : nothing
+    while code !== nothing
+        code_worlds = WorldRange(code.min_world, code.max_world)
+        if world in code_worlds
+            valid_worlds = intersect(valid_worlds, code_worlds)
+        end
+        code = isdefined(code, :next) ? code.next : nothing
+    end
+    return valid_worlds
 end
 
 # enable caching of unoptimized generated code if the generator is `CachedGenerator`
