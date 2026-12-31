@@ -3203,6 +3203,9 @@ static jl_typemap_entry_t *do_typemap_search(jl_methtable_t *mt JL_PROPAGATES_RO
 static void _method_table_invalidate(jl_methcache_t *mc, void *env0) JL_CANSAFEPOINT
 {
     // drop this method from mc->cache
+    // An insertion relinks the lists of mc->cache in place under this lock, so a walk without
+    // it can end early and leave a deleted method callable.
+    JL_LOCK(&mc->writelock);
     jl_typemap_visitor(jl_atomic_load_relaxed(&mc->cache), disable_mt_cache, env0);
     jl_genericmemory_t *leafcache = jl_atomic_load_relaxed(&mc->leafcache);
     size_t i, l = leafcache->length;
@@ -3215,6 +3218,7 @@ static void _method_table_invalidate(jl_methcache_t *mc, void *env0) JL_CANSAFEP
             }
         }
     }
+    JL_UNLOCK(&mc->writelock);
 }
 
 static int invalidate_deleted_dispatch(jl_typemap_entry_t *deleted, size_t max_world) JL_CANSAFEPOINT;
