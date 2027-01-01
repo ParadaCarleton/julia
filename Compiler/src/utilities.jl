@@ -90,10 +90,23 @@ function get_staged(mi::MethodInstance, world::UInt)
         return nothing
     end
     edges = src.edges
-    if src.max_world > world && !(edges === nothing || isempty(edges))
+    limit = src.max_world # as the generator gave it
+    if limit > world && !(edges === nothing || isempty(edges))
         # The edges report only the changes that come after they are stored. Inference opens
         # the code when it stores them, if no newer world has come.
-        src.max_world = min(src.max_world, last_world_of_edges(edges isa SimpleVector ? edges : Core.svec(edges...), world))
+        last_world = last_world_of_edges(edges isa SimpleVector ? edges : Core.svec(edges...), world)
+        src.max_world = min(limit, last_world)
+        if cache_ci !== nothing
+            uninferred = cache_ci[]
+            if uninferred.max_world == world # where `jl_code_for_staged` ends it
+                opens = limit == typemax(UInt) && last_world == get_world_counter()
+                # The task that cached the code may not have stored its backedges yet, and a
+                # change since `world` may have removed some. To open it takes all of them.
+                opens && store_backedges(uninferred, uninferred.edges)
+                @atomicreplace uninferred.max_world world => src.max_world
+                opens && ccall(:jl_promote_ci_to_current, Cvoid, (Any, UInt), uninferred, last_world)
+            end
+        end
     end
     return src
 end
@@ -106,6 +119,9 @@ Return the last world, up to the newest one, in which everything that a generato
 
 A task in an old world may be the first to run a generator. A lookup that has changed since ends
 its answer there. If none has, the newer worlds can use the answer, so they need not compile it again.
+
+An edge to a `MethodInstance` stands for the method that the lookup found. A generator that uses
+code from a cache outside the `MethodInstance` has to name its `CodeInstance`.
 """
 function last_world_of_edges(edges::SimpleVector, world::UInt)
     last_world = get_world_counter()
@@ -137,14 +153,16 @@ there holds. The generator may have used what inference knew about `mi`, which e
 callee of `mi` changes.
 """
 function lookup_worlds(mi::MethodInstance, @nospecialize(invokesig), world::UInt)
+    def = mi.def::Method
+    mt = isdefined(def, :external_mt) ? def.external_mt::MethodTable : nothing
     if invokesig === nothing
-        result = _findall(mi.specTypes, nothing, world, -1, true)
-        found = result !== nothing && any(match::MethodMatch -> match.method === mi.def, result.matches)
+        result = _findall(mi.specTypes, mt, world, -1, true)
+        found = result !== nothing && any(match::MethodMatch -> match.method === def, result.matches)
         found || return WorldRange(world)
         valid_worlds = result.valid_worlds
     else
-        match, valid_worlds = _findsup(invokesig, nothing, world)
-        match !== nothing && match.method === mi.def || return WorldRange(world)
+        match, valid_worlds = _findsup(invokesig, mt, world)
+        match !== nothing && match.method === def || return WorldRange(world)
     end
     code = isdefined(mi, :cache) ? mi.cache : nothing
     while code !== nothing
