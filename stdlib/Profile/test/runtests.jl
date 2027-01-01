@@ -151,38 +151,6 @@ end
     @test read(`$(Base.julia_cmd()) --startup-file=no -e $script`, String) == "done"
 end
 
-@testset "another thread records stacks while the profiler samples" begin
-    script = """
-        using Profile
-        const started, done = Threads.Atomic{Int}(0), Threads.Atomic{Bool}(false)
-        states = fill(C_NULL, 2)
-        workers = map(1:2) do i
-            Threads.@spawn begin
-                states[i] = @ccall jl_get_ptls_states()::Ptr{Cvoid}
-                Threads.atomic_add!(started, 1)
-                while !done[]; GC.safepoint(); end
-            end
-        end
-        while started[] < 2; yield(); end
-        Profile.init(n=10^7, delay=0.0005)
-        Profile.start_timer()
-        entries, recorded = zeros(UInt, 10_000), 0
-        for i in 1:5_000
-            global recorded += @ccall jl_try_record_thread_backtrace(states[i % 2 + 1]::Ptr{Cvoid}, entries::Ptr{UInt}, 10_000::Csize_t)::Csize_t
-        end
-        Profile.stop_timer()
-        done[] = true
-        foreach(wait, workers)
-        print(recorded > 0 ? "done" : "nothing recorded")
-        """
-    output = Pipe()
-    process = run(pipeline(`$(Base.julia_cmd()) --startup-file=no -t4 -e $script`; stdout=output, stderr=stderr); wait=false)
-    close(output.in)
-    watchdog = Timer(_ -> kill(process, Base.SIGKILL), 60)
-    @test read(output, String) == "done"
-    close(watchdog)
-end
-
 Profile.clear()
 
 @profile busywait(1, 20)
@@ -474,6 +442,36 @@ function run_with_watchdog(cmd, timeout=600)
     close(t)
     close(p)
     success(p) ? s : ""
+end
+
+@testset "another thread records stacks while the profiler samples" begin
+    script = """
+        using Profile
+        const started, done = Threads.Atomic{Int}(0), Threads.Atomic{Bool}(false)
+        states = fill(C_NULL, 2)
+        workers = map(1:2) do i
+            Threads.@spawn begin
+                states[i] = @ccall jl_get_ptls_states()::Ptr{Cvoid}
+                Threads.atomic_add!(started, 1)
+                while !done[]; GC.safepoint(); end
+            end
+        end
+        while started[] < 2; yield(); end
+        Profile.init(n=10^7, delay=0.0005)
+        Profile.start_timer()
+        entries, recorded = zeros(UInt, 10_000), 0
+        finish = time() + 10 # a hang needs up to 30,000 recordings
+        while time() < finish
+            for state in states
+                global recorded += @ccall jl_try_record_thread_backtrace(state::Ptr{Cvoid}, entries::Ptr{UInt}, 10_000::Csize_t)::Csize_t
+            end
+        end
+        Profile.stop_timer()
+        done[] = true
+        foreach(wait, workers)
+        print(recorded > 0 ? "done" : "nothing recorded")
+        """
+    @test run_with_watchdog(`$(Base.julia_cmd()) --startup-file=no -t4 -e $script`) == "done"
 end
 
 # Profile deadlocking in compilation (debuginfo registration)
