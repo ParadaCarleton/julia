@@ -3044,6 +3044,7 @@ struct invalidate_mt_env {
     jl_value_t *newentry_sig;
     jl_array_t *shadowed;
     size_t max_world;
+    size_t nkept; // matched entries that stay valid
 };
 
 // Whether a new method that shadows the specialization behind a dispatch cache entry can
@@ -3083,8 +3084,10 @@ static int invalidate_mt_cache(jl_typemap_entry_t *oldentry, void *closure0) JL_
                 break;
             }
         }
-        if (intersects)
+        if (intersects) {
             intersects = mt_cache_entry_shadowed(oldentry, mi, env->newentry_sig);
+            env->nkept += !intersects;
+        }
         if (intersects) {
             if (_jl_debug_method_invalidation) {
                 jl_array_ptr_1d_push(_jl_debug_method_invalidation, (jl_value_t*)mi);
@@ -4133,6 +4136,7 @@ void jl_method_table_activate_with_record(jl_typemap_entry_t *newentry, jl_array
             mt_cache_env.max_world = max_world;
             mt_cache_env.shadowed = oldmi;
             mt_cache_env.newentry_sig = type;
+            mt_cache_env.nkept = 0;
 
             jl_typemap_visitor(jl_atomic_load_relaxed(&mc->cache), invalidate_mt_cache, (void*)&mt_cache_env);
             invalidate_leafcache(mc, max_world);
@@ -4551,6 +4555,7 @@ JL_DLLEXPORT void jl_add_codeinsts_to_jit(jl_array_t *codeinsts, jl_array_t *src
         mt_cache_env.max_world = 0;
         mt_cache_env.shadowed = shadowed;
         mt_cache_env.newentry_sig = mi->specTypes;
+        mt_cache_env.nkept = 0;
         jl_typemap_visitor(jl_atomic_load_relaxed(&mc->cache), invalidate_mt_cache, (void*)&mt_cache_env);
         jl_genericmemory_t *leafcache = jl_atomic_load_relaxed(&mc->leafcache);
         size_t i, l = leafcache->length;
@@ -4565,6 +4570,8 @@ JL_DLLEXPORT void jl_add_codeinsts_to_jit(jl_array_t *codeinsts, jl_array_t *src
                 }
             }
         }
+        if (mt_cache_env.nkept == 0)
+            jl_atomic_fetch_and_relaxed(&unspecialized->flags, (uint8_t)~JL_MI_FLAGS_MASK_IN_DISPATCH_CACHE);
     }
     JL_UNLOCK(&mc->writelock);
     JL_GC_POP();

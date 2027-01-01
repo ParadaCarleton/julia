@@ -911,9 +911,38 @@ end
     @test Base.inferencebarrier(pair_macro)(args...) == (2, 1)
     generic = only(methods(pair_macro)).unspecialized
     @test valid_entries(generic) == 1
+    @test generic.flags & 0x10 != 0
     mi = Base.method_instance(pair_macro, typeof(args))
     code = Base.Compiler.typeinf_ext_toplevel(mi, Base.get_world_counter(), Base.Compiler.SOURCE_MODE_ABI)
     @test code isa Core.CodeInstance
     @test valid_entries(generic) == 0
+    @test generic.flags & 0x10 == 0
     @test Base.inferencebarrier(pair_macro)(args...) == (2, 1)
+end
+
+@testset "a system image marks the generic versions that its dispatch cache holds" begin
+    script = """
+        const held, marked = Base.IdSet{Any}(), Base.IdSet{Any}()
+        visit(table::Core.TypeMapLevel) = foreach(i -> isdefined(table, i) && visit(getfield(table, i)), 1:nfields(table))
+        visit(table::Memory{Any}) = foreach(i -> isassigned(table, i) && visit(table[i]), eachindex(table))
+        visit(table) = nothing
+        function visit(entry::Core.TypeMapEntry)
+            entry.max_world == typemax(UInt) && push!(held, entry.func)
+            visit(entry.next)
+        end
+        visit(Core.methodtable.cache.cache)
+        visit(Core.methodtable.cache.leafcache)
+        generic = Base.IdSet{Any}()
+        Base.visit(Core.methodtable) do method
+            isdefined(method, :unspecialized) || return
+            push!(generic, method.unspecialized)
+            method.unspecialized.flags & 0x10 == 0 || push!(marked, method.unspecialized)
+        end
+        intersect!(held, generic)
+        println(length(held), " ", length(setdiff(held, marked)), " ", length(setdiff(marked, held)))
+        """
+    held, unmarked, stale = parse.(Int, split(read(`$(Base.julia_cmd()) --startup-file=no -e $script`, String)))
+    @test held > 0
+    @test unmarked == 0
+    @test stale < held
 end
