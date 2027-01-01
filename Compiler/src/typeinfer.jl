@@ -309,7 +309,7 @@ function finish!(interp::AbstractInterpreter, mi::MethodInstance, ci::CodeInstan
     end
     engine_reject(interp, ci)
     # The backedges report the changes from here on. Open the code only if none came before.
-    ccall(:jl_promote_ci_to_current, Cvoid, (Any, UInt), ci, validation_world)
+    isempty(edges) || ccall(:jl_promote_ci_to_current, Cvoid, (Any, UInt), ci, validation_world)
     return nothing
 end
 
