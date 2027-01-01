@@ -403,6 +403,18 @@ wc_aiw2 = get_world_counter()
 @test Base.invoke_in_world(wc_aiw1, g_inworld, 2, y=3) == "world one; x=2, y=3"
 @test Base.invoke_in_world(wc_aiw2, g_inworld, 2, y=3) == "world two; x=2, y=3"
 
+redefined_twice(x) = 1
+let first_world = Base.get_world_counter(), call(world) = Base.invoke_in_world(world, redefined_twice, 0)
+    @eval redefined_twice(x) = 2
+    second_world = Base.get_world_counter()
+    @test @invokelatest(precompile(redefined_twice, (Int,)))
+    @test call(first_world) == 1
+    @test call(first_world) == 1
+    # This leaves alone the cache entry for `first_world` that the call site holds.
+    @eval redefined_twice(x) = 3
+    @test call(second_world) == 2
+end
+
 # logging
 mc48954(x, y) = false
 mc48954(x::Int, y::Int) = x == y
@@ -663,6 +675,110 @@ let world = Base.get_world_counter()
     @test Core.eval(dst, :x) == 1
 end
 
+# Three tests share this source: two of them run it in a new process.
+const visit_entries_source = """
+    visit_entries(f, table) = nothing
+    visit_entries(f, entry::Core.TypeMapEntry) = (f(entry); visit_entries(f, entry.next))
+    visit_entries(f, table::Core.TypeMapLevel) =
+        foreach(i -> isdefined(table, i) && visit_entries(f, getfield(table, i)), 1:nfields(table))
+    visit_entries(f, table::Memory{Any}) =
+        foreach(i -> isassigned(table, i) && visit_entries(f, table[i]), eachindex(table))
+    function valid_targets()
+        targets = Base.IdSet{Any}()
+        for table in (Core.methodtable.cache.cache, Core.methodtable.cache.leafcache)
+            visit_entries(entry -> entry.max_world == typemax(UInt) && push!(targets, entry.func), table)
+        end
+        return targets
+    end
+    """
+include_string(@__MODULE__, visit_entries_source)
+
+module GenericThenCompiled
+macro pair(x)
+    return (x, 1)
+end
+const pair_macro = var"@pair"
+end
+@testset "compiled code ends the dispatch entries of the generic version" begin
+    (; pair_macro) = GenericThenCompiled
+    args = (LineNumberNode(1), Main, 2)
+    # a macro is not inferred before a call, so it runs through its generic version
+    @test Base.inferencebarrier(pair_macro)(args...) == (2, 1)
+    generic = only(methods(pair_macro)).unspecialized
+    @test generic in valid_targets()
+    @test generic.flags & 0x10 != 0
+    mi = Base.method_instance(pair_macro, typeof(args))
+    code = Base.Compiler.typeinf_ext_toplevel(mi, Base.get_world_counter(), Base.Compiler.SOURCE_MODE_ABI)
+    @test code isa Core.CodeInstance
+    @test !(generic in valid_targets())
+    @test generic.flags & 0x10 == 0
+    @test Base.inferencebarrier(pair_macro)(args...) == (2, 1)
+end
+
+@testset "a system image marks the generic versions that its dispatch cache holds" begin
+    script = """
+        $visit_entries_source
+        targets = valid_targets()
+        generic = Base.IdSet{Any}()
+        Base.visit(method -> isdefined(method, :unspecialized) && push!(generic, method.unspecialized), Core.methodtable)
+        held = intersect(generic, targets)
+        marked = filter(mi -> mi.flags & 0x10 != 0, generic)
+        println(length(held), " ", length(setdiff(held, marked)), " ", length(setdiff(marked, held)))
+        """
+    held, unmarked, stale = parse.(Int, split(read(`$(Base.julia_cmd()) --startup-file=no -e $script`, String)))
+    @test held > 0
+    @test unmarked == 0
+    @test stale < held
+end
+
+@testset "a search ends an entry whose store is in progress" begin
+    script = """
+        $visit_entries_source
+        module Work end
+        const numbers = 1:50
+        const macros = map(i -> Core.eval(Work, :(macro \$(Symbol(:m, i))(x); (x, \$i); end)), numbers)
+        # the owner keeps this code out of the calls below, which then run the generic version
+        const sources = [only(code_typed(f, (LineNumberNode, Module, Int)))[1] for f in macros]
+        const codes = map(macros, sources) do f, source
+            mi = Base.method_instance(f, (LineNumberNode, Module, Int))
+            code = Core.CodeInstance(mi, :other_owner, source.rettype, Any, nothing, nothing, Int32(0), source.min_world,
+                typemax(UInt), zero(UInt32), nothing, source.debuginfo, source.edges)
+            @ccall jl_mi_cache_insert(mi::Any, code::Any)::Cvoid
+            @ccall jl_add_codeinsts_to_jit(Any[code]::Any, Any[source]::Any)::Cvoid
+            code
+        end
+        const turn, finished = Threads.Atomic{Int}(0), Threads.Atomic{Bool}(false)
+        lock_world(held) = while !finished[]
+            # this holds the lock that a store needs to extend its entry
+            @ccall jl_promote_cis_to_current(held::Ptr{Any}, length(held)::Csize_t, Base.get_world_counter()::Csize_t)::Cvoid
+            Libc.systemsleep(0.001) # the others get a turn
+        end
+        is_marked(method) = isdefined(method, :unspecialized) && method.unspecialized.flags & 0x10 != 0
+        function search(i)
+            method = only(methods(macros[i]))
+            deadline = time() + 120
+            while turn[] < i || !is_marked(method)
+                time() < deadline || error("no entry of macro ", i, " has the mark")
+                GC.safepoint()
+            end
+            @ccall jl_add_codeinsts_to_jit(Any[codes[i]]::Any, Any[sources[i]]::Any)::Cvoid
+        end
+        foreach(precompile, (lock_world, search), ((Vector{Any},), (Int,)))
+        holder = Threads.@spawn lock_world(fill!(Vector{Any}(undef, 10^6), codes[1]))
+        searcher = Threads.@spawn foreach(search, numbers)
+        for i in numbers
+            turn[] = i
+            Base.invokelatest(macros[i], LineNumberNode(1), Main, "not an Int")
+        end
+        wait(searcher)
+        finished[] = true
+        wait(holder)
+        targets = valid_targets()
+        print(count(f -> only(methods(f)).unspecialized in targets, macros))
+        """
+    @test read(`$(Base.julia_cmd()) --startup-file=no -t4 -e $script`, String) == "0"
+end
+
 # issue #59429 - world age semantics with toplevel in macros
 module M59429
 using Test
@@ -884,4 +1000,77 @@ ambigpair_f(::Integer, ::Int) = 2
 let (match, worlds) = Core.Compiler._findsup(Tuple{typeof(ambigpair_f), Int, Int}, nothing, get_world_counter())
     @test match === nothing
     @test worlds.min_world > wc_ambigpair
+end
+
+unfinished_callee() = 1
+unfinished_middle() = @noinline unfinished_callee()
+unfinished_caller() = @noinline unfinished_middle()
+@test unfinished_middle() == 1
+let middle = Base.method_instance(unfinished_middle, ()), caller = Base.method_instance(unfinished_caller, ())
+    # Inference stores the backedges of a new `CodeInstance` before its edges. A method can
+    # change on another thread between the two.
+    unfinished = Base.Compiler.engine_reserve(caller, :unfinished)
+    Base.Compiler.add_backedge!(unfinished, nothing, middle)
+    @test !isdefined(unfinished, :edges)
+    @eval unfinished_callee() = 2 # invalidates `middle`, which has the unfinished caller
+    @test middle.cache.max_world < Base.get_world_counter()
+    Base.Compiler.engine_reject(Base.Compiler.NativeInterpreter(), unfinished)
+    @test @invokelatest(unfinished_caller()) == 2
+end
+
+unfinished_ambiguous(x::Int, y) = 1
+unfinished_ambiguous_caller() = unfinished_ambiguous(1, 1)
+@test unfinished_ambiguous_caller() == 1
+let callee = Base.method_instance(unfinished_ambiguous, (Int, Int)), caller = Base.method_instance(unfinished_ambiguous_caller, ())
+    # As above, for a new method that only makes a call ambiguous.
+    unfinished = Base.Compiler.engine_reserve(caller, :unfinished)
+    Base.Compiler.add_backedge!(unfinished, nothing, callee)
+    @eval unfinished_ambiguous(x, y::Int) = 2
+    Base.Compiler.engine_reject(Base.Compiler.NativeInterpreter(), unfinished)
+    @test_throws MethodError @invokelatest(unfinished_ambiguous_caller())
+end
+
+module NotInferred
+    using Test
+    Base.Experimental.@compiler_options infer=no
+    callee(x::Any) = 5
+    callee(x::Int) = 2
+    const special = which(callee, Tuple{Int})
+    function generator(world::UInt, source, self, _)
+        match = Base._which(Tuple{typeof(callee),Int}; world)
+        answer = match.method === special ? 2 : 5
+        # Stands in for another thread that deletes the method while the generator runs.
+        answer == 2 && ccall(:jl_method_table_disable, Cvoid, (Any,), special)
+        src = Core.GeneratedFunctionStub(identity, Core.svec(:self, :x), Core.svec())(world, source, answer)
+        src.edges = Core.svec(Base.specialize_method(match))
+        src.min_world = world
+        return src
+    end
+    @eval function generated(x)
+        $(Expr(:meta, :generated_only))
+        $(Expr(:meta, :generated, generator))
+    end
+    # Each call runs in the newest world at its start.
+    @test generated(1) == 2
+    @test generated(1) == callee(1) == 5
+
+    unrelated(x::Int) = 1
+    const unrelated_method = Ref{Union{Method,Nothing}}(which(unrelated, Tuple{Int}))
+    function edgeless_generator(world::UInt, source, self, _)
+        # A change on another thread does not end code that depends on nothing.
+        method = unrelated_method[]
+        unrelated_method[] = nothing
+        method === nothing || ccall(:jl_method_table_disable, Cvoid, (Any,), method)
+        src = Core.GeneratedFunctionStub(identity, Core.svec(:self, :x), Core.svec())(world, source, :x)
+        src.edges = nothing
+        src.min_world = 1
+        return src
+    end
+    @eval function edgeless(x)
+        $(Expr(:meta, :generated_only))
+        $(Expr(:meta, :generated, edgeless_generator))
+    end
+    @test edgeless(1) == 1
+    @test unrelated_method[] === nothing
+    @test Base.method_instance(edgeless, (Int,)).cache.max_world == typemax(UInt)
 end

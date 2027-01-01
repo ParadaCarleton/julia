@@ -434,7 +434,11 @@ public:
     DenseMap<AttributeList, std::map<
         std::tuple<GlobalVariable*, FunctionType*, CallingConv::ID>,
         GlobalVariable*>> allPltMap;
-    SmallVector<std::unique_ptr<Module>, 0> llvmcall_modules;
+    struct LLVMCallModule {
+        std::unique_ptr<Module> module;
+        std::string entry_name;
+    };
+    SmallVector<LLVMCallModule, 0> llvmcall_modules;
 
     // inputs
     const DataLayout &DL;
@@ -781,6 +785,7 @@ public:
     void addGlobalMapping(StringRef Name, uint64_t Addr) JL_NOTSAFEPOINT;
     void addSharedGlobalMapping(StringRef Name, uint64_t Addr) JL_NOTSAFEPOINT;
     void addOutput(jl_emitted_output_t O) JL_NOTSAFEPOINT;
+    void addOutputs(MutableArrayRef<jl_emitted_output_t> Os) JL_NOTSAFEPOINT;
 
     // Methods mainly for the C API
     Error addExternalModule(orc::JITDylib &JD, orc::ThreadSafeModule TSM, bool ShouldOptimize = false) JL_NOTSAFEPOINT;

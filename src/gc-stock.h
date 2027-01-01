@@ -98,8 +98,9 @@ typedef struct _jl_gc_chunk_t {
 
 // Metadata structure that is paired with each pool-allocated page
 typedef struct _jl_gc_pagemeta_t {
-    // Pointer to the next metadata structure in the linked list
-    struct _jl_gc_pagemeta_t *next;
+    // Pointer to the next metadata structure in the linked list. Atomic: a thread
+    // racing to pop a page reads the links of pages that another thread already took.
+    _Atomic(struct _jl_gc_pagemeta_t *) next;
     // Index of the size class, in the pool allocator, that this metadata structure belongs to
     uint8_t pool_n;
     // Whether any cell in the page is marked
@@ -124,6 +125,9 @@ typedef struct _jl_gc_pagemeta_t {
     // finalizer has run, so the next quick sweep must visit the page even
     // though it then holds no young cells.
     uint8_t has_finalized;
+    // Whether the page is on its owner's `page_metadata_old` list (see `gc_sweep_pool`).
+    // Only a sweep or the reset of a recycled page changes it, so mutators may read it on live pages.
+    uint8_t on_old_list;
     // Number of old objects in the page
     uint16_t nold;
     // Number of old objects in the page at the end of the previous full sweep
@@ -168,7 +172,7 @@ extern jl_gc_page_stack_t global_page_pool_freed;
 STATIC_INLINE void push_lf_back_nosync(jl_gc_page_stack_t *pool, jl_gc_pagemeta_t *elt) JL_NOTSAFEPOINT
 {
     jl_gc_pagemeta_t *old_back = jl_atomic_load_relaxed(&pool->bottom);
-    elt->next = old_back;
+    jl_atomic_store_relaxed(&elt->next, old_back);
     jl_atomic_store_relaxed(&pool->bottom, elt);
 }
 
@@ -176,7 +180,7 @@ STATIC_INLINE void push_lf_back(jl_gc_page_stack_t *pool, jl_gc_pagemeta_t *elt)
 {
     while (1) {
         jl_gc_pagemeta_t *old_back = jl_atomic_load_relaxed(&pool->bottom);
-        elt->next = old_back;
+        jl_atomic_store_relaxed(&elt->next, old_back);
         if (jl_atomic_cmpswap(&pool->bottom, &old_back, elt)) {
             break;
         }
@@ -184,14 +188,39 @@ STATIC_INLINE void push_lf_back(jl_gc_page_stack_t *pool, jl_gc_pagemeta_t *elt)
     }
 }
 
-STATIC_INLINE jl_gc_pagemeta_t *try_pop_lf_back(jl_gc_page_stack_t *pool) JL_NOTSAFEPOINT
+// Push the chain of pages `head` ... `tail` (linked through `next`) with a single CAS.
+// Return whether the stack was empty.
+STATIC_INLINE int push_lf_back_chain(jl_gc_page_stack_t *pool, jl_gc_pagemeta_t *head, jl_gc_pagemeta_t *tail) JL_NOTSAFEPOINT
+{
+    while (1) {
+        jl_gc_pagemeta_t *old_back = jl_atomic_load_relaxed(&pool->bottom);
+        jl_atomic_store_relaxed(&tail->next, old_back);
+        if (jl_atomic_cmpswap(&pool->bottom, &old_back, head)) {
+            return old_back == NULL;
+        }
+        jl_cpu_pause();
+    }
+}
+
+// Pop up to `max` pages with a single CAS. They stay linked through `next`, and
+// `*plast` is the last of them (its `next` is not reset). Only for a stack that
+// nothing is pushed to meanwhile: `bottom` then never returns to a page that was
+// popped, so a successful CAS means that no page of the chain was taken.
+STATIC_INLINE jl_gc_pagemeta_t *try_pop_lf_back_batch(jl_gc_page_stack_t *pool, int max, jl_gc_pagemeta_t **plast) JL_NOTSAFEPOINT
 {
     for (int i = 0; i < (1 << 10); i++) {
         jl_gc_pagemeta_t *old_back = jl_atomic_load_relaxed(&pool->bottom);
         if (old_back == NULL) {
             return NULL;
         }
-        if (jl_atomic_cmpswap(&pool->bottom, &old_back, old_back->next)) {
+        jl_gc_pagemeta_t *last = old_back;
+        jl_gc_pagemeta_t *next = jl_atomic_load_relaxed(&last->next);
+        for (int n = 1; n < max && next != NULL; n++) {
+            last = next;
+            next = jl_atomic_load_relaxed(&last->next);
+        }
+        if (jl_atomic_cmpswap(&pool->bottom, &old_back, next)) {
+            *plast = last;
             return old_back;
         }
         jl_cpu_pause();
@@ -205,7 +234,7 @@ STATIC_INLINE jl_gc_pagemeta_t *pop_lf_back_nosync(jl_gc_page_stack_t *pool) JL_
     if (old_back == NULL) {
         return NULL;
     }
-    jl_atomic_store_relaxed(&pool->bottom, old_back->next);
+    jl_atomic_store_relaxed(&pool->bottom, jl_atomic_load_relaxed(&old_back->next));
     return old_back;
 }
 
@@ -213,11 +242,12 @@ STATIC_INLINE jl_gc_pagemeta_t *pop_lf_back_nosync(jl_gc_page_stack_t *pool) JL_
 STATIC_INLINE jl_gc_pagemeta_t *pop_lf_back(jl_gc_page_stack_t *pool) JL_NOTSAFEPOINT
 {
     while (1) {
-        jl_gc_pagemeta_t *old_back = jl_atomic_load_relaxed(&pool->bottom);
+        // acquire: orders the read of `next` after the push that published `old_back`
+        jl_gc_pagemeta_t *old_back = jl_atomic_load_acquire(&pool->bottom);
         if (old_back == NULL) {
             return NULL;
         }
-        if (jl_atomic_cmpswap(&pool->bottom, &old_back, old_back->next)) {
+        if (jl_atomic_cmpswap(&pool->bottom, &old_back, jl_atomic_load_relaxed(&old_back->next))) {
             return old_back;
         }
         jl_cpu_pause();
@@ -445,9 +475,29 @@ STATIC_INLINE void set_page_metadata(jl_gc_pagemeta_t *pg) JL_NOTSAFEPOINT
     *(jl_gc_pagemeta_t**)(pg->data) = pg;
 }
 
+// Make the next sweep return the old list that holds `pg`, if one does.
+// Call it whenever `pg` comes to need a quick scan.
+STATIC_INLINE void gc_invalidate_old_page_list(jl_gc_pagemeta_t *pg) JL_NOTSAFEPOINT
+{
+    if (!pg->on_old_list)
+        return;
+    // Use the published TLS table on mutator and collector threads.
+    // A parked page's owner was registered before the sweep parked it.
+    jl_ptls_t *all_tls_states = jl_atomic_load_acquire(&jl_all_tls_states);
+    jl_ptls_t owner = all_tls_states[pg->thread_n];
+    assert(owner != NULL);
+    jl_atomic_store_relaxed(&owner->gc_tls.page_metadata_old_stale, 1);
+}
+
+STATIC_INLINE void gc_page_set_young(jl_gc_pagemeta_t *pg) JL_NOTSAFEPOINT
+{
+    pg->has_young = 1;
+    gc_invalidate_old_page_list(pg);
+}
+
 STATIC_INLINE void push_page_metadata_back(jl_gc_pagemeta_t **ppg, jl_gc_pagemeta_t *elt) JL_NOTSAFEPOINT
 {
-    elt->next = *ppg;
+    jl_atomic_store_relaxed(&elt->next, *ppg);
     *ppg = elt;
 }
 
@@ -455,7 +505,7 @@ STATIC_INLINE jl_gc_pagemeta_t *pop_page_metadata_back(jl_gc_pagemeta_t **ppg) J
 {
     jl_gc_pagemeta_t *v = *ppg;
     if (*ppg != NULL) {
-        *ppg = (*ppg)->next;
+        *ppg = jl_atomic_load_relaxed(&(*ppg)->next);
     }
     return v;
 }
@@ -638,7 +688,7 @@ NOINLINE void jl_gc_free_page(jl_gc_pagemeta_t *p) JL_NOTSAFEPOINT;
 
 // Zero-initialize before use. Requires stopped mutators, stable page lists, and
 // the GC's gc_n_threads/gc_all_tls_states snapshot. Includes unadopted partial
-// pages, but not empty pages in the free pools.
+// pages and the old pages that quick sweeps skip, but not empty pages in the free pools.
 typedef struct {
     int stack_idx;
     jl_gc_pagemeta_t *next;
@@ -656,7 +706,7 @@ void gc_final_pause_end(int64_t t0, int64_t tend) JL_NOTSAFEPOINT;
 
 // GC_TIME
 void gc_time_pool_start(void) JL_NOTSAFEPOINT;
-void gc_time_count_page(int freedall, int pg_skpd) JL_NOTSAFEPOINT;
+void gc_time_count_pages(size_t num_freed, size_t num_skipped, size_t num_total) JL_NOTSAFEPOINT;
 void gc_time_pool_end(int sweep_full) JL_NOTSAFEPOINT;
 void gc_time_big_start(void) JL_NOTSAFEPOINT;
 void gc_time_count_big(int old_bits, int bits) JL_NOTSAFEPOINT;

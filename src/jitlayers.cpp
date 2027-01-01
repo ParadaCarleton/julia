@@ -460,16 +460,15 @@ jl_emit_codeinsts_to_jit_impl(jl_code_instance_t **codeinsts, jl_code_info_t **s
         return;
 
     JL_TIMING(CODEINST_COMPILE, CODEINST_COMPILE);
-    const char *name = name_from_method_instance(jl_get_ci_mi(codeinsts[len - 1]));
-    auto ctx = std::make_unique<LLVMContext>();
     auto &dl = jl_ExecutionEngine->getDataLayout();
     auto &tt = jl_ExecutionEngine->getTargetTriple();
-    auto mod = jl_create_llvm_module(name, *ctx, dl, tt);
-    jl_codegen_output_t out{*mod};
-    out.get_context().setDiscardValueNames(true);
-    out.imaging_mode = false;
-    JL_GC_PUSH1(&out.temporary_roots);
-
+    auto &ES = jl_ExecutionEngine->getExecutionSession();
+    // Each CodeInstance gets a module of its own: which ones are compiled together depends
+    // on what has been compiled already, which varies from run to run, and the object
+    // cache only finds a module with the same contents. The modules are added to the JIT
+    // together, so that none of them is linked before the others are there to be called
+    // directly.
+    SmallVector<jl_emitted_output_t, 0> outputs;
     for (int i = 0; i < len; ++i) {
         jl_code_instance_t *codeinst = codeinsts[i];
         jl_code_info_t *src = srcs[i];
@@ -478,11 +477,17 @@ jl_emit_codeinsts_to_jit_impl(jl_code_instance_t **codeinsts, jl_code_info_t **s
         if (jl_atomic_load_relaxed(&codeinst->invoke))
             continue;
 
+        auto ctx = std::make_unique<LLVMContext>();
+        auto mod = jl_create_llvm_module(name_from_method_instance(mi), *ctx, dl, tt);
+        jl_codegen_output_t out{*mod};
+        out.get_context().setDiscardValueNames(true);
+        out.imaging_mode = false;
         out.temporary_roots = jl_alloc_array_1d(jl_array_any_type, 0);
-        out.temporary_roots_set.clear();
+        JL_GC_PUSH1(&out.temporary_roots);
+
         if (!jl_emit_codeinst(out, codeinst, src)) { // contains safepoints
             JL_GC_POP();
-            return;
+            continue; // its callers in the other modules call it through its `invoke`
         }
 
         // contains safepoints
@@ -494,21 +499,19 @@ jl_emit_codeinsts_to_jit_impl(jl_code_instance_t **codeinsts, jl_code_info_t **s
         // the code is registered, which runs under the JIT's locks).
         if (jl_is_method(mi->def.value) && mi->def.method->is_for_opaque_closure)
             jl_as_global_root((jl_value_t*)codeinst, 1);
+
+        out.temporary_roots = nullptr;
+        out.temporary_roots_set.clear();
+        JL_GC_POP();
+
+        if (out.ci_funcs.empty())
+            continue;
+
+        emit_llvmcall_modules(out);
+
+        outputs.push_back(out.finish(std::move(ctx), std::move(mod), *ES.getSymbolStringPool()));
     }
-
-    out.temporary_roots = nullptr;
-    out.temporary_roots_set.clear();
-    JL_GC_POP();
-
-    if (out.ci_funcs.empty())
-        return;
-
-    emit_llvmcall_modules(out);
-
-    auto &ES = jl_ExecutionEngine->getExecutionSession();
-    jl_emitted_output_t emitted =
-        out.finish(std::move(ctx), std::move(mod), *ES.getSymbolStringPool());
-    jl_ExecutionEngine->addOutput(std::move(emitted));
+    jl_ExecutionEngine->addOutputs(outputs);
 }
 
 extern "C" JL_DLLEXPORT_CODEGEN
@@ -533,8 +536,10 @@ void jl_generate_fptr_for_unspecialized_impl(jl_code_instance_t *unspec)
     }
     auto ct = jl_current_task;
     bool timed = (ct->reentrant_timing & 1) == 0;
-    if (timed)
+    if (timed) {
         ct->reentrant_timing |= 1;
+        jl_compile_allocd_open(ct);
+    }
     uint64_t compiler_start_time = 0;
     uint8_t measure_compile_time_enabled = jl_atomic_load_relaxed(&jl_measure_compile_time_enabled);
     if (measure_compile_time_enabled)
@@ -580,6 +585,7 @@ void jl_generate_fptr_for_unspecialized_impl(jl_code_instance_t *unspec)
             auto end = jl_hrtime();
             jl_atomic_fetch_add_relaxed(&jl_cumulative_compile_time, end - compiler_start_time);
         }
+        jl_compile_allocd_close(ct);
         ct->reentrant_timing &= ~1ull;
     }
 }
@@ -2112,16 +2118,25 @@ static void timing_print_module_names(jl_timing_block_t *block,
 
 void JuliaOJIT::addOutput(jl_emitted_output_t O)
 {
+    addOutputs(MutableArrayRef<jl_emitted_output_t>(O));
+}
+
+// Adds them all at once: no other thread links code in between, which could otherwise
+// find some of them in the JIT but not the others it calls.
+void JuliaOJIT::addOutputs(MutableArrayRef<jl_emitted_output_t> Os)
+{
     JL_TIMING(LLVM_JIT, JIT_Total);
-    ++ModulesAdded;
-#ifdef ENABLE_TIMINGS
-    timing_print_module_names(JL_TIMING_DEFAULT_BLOCK, *O.module);
-#endif
-    std::unique_lock Lock{LinkerMutex};
-    auto MU = std::make_unique<JLMaterializationUnit>(
-        JLMaterializationUnit::Create(*this, ObjectLayer, std::move(O)));
     ExitOnError check{"Failed to add objectfile to JIT!"};
-    check(JD.define(MU, JD.getDefaultResourceTracker()));
+    std::unique_lock Lock{LinkerMutex};
+    for (auto &O : Os) {
+        ++ModulesAdded;
+#ifdef ENABLE_TIMINGS
+        timing_print_module_names(JL_TIMING_DEFAULT_BLOCK, *O.module);
+#endif
+        auto MU = std::make_unique<JLMaterializationUnit>(
+            JLMaterializationUnit::Create(*this, ObjectLayer, std::move(O)));
+        check(JD.define(MU, JD.getDefaultResourceTracker()));
+    }
 }
 
 orc::JITDylib& JuliaOJIT::createJITDylib(StringRef NamePrefix)
@@ -2250,6 +2265,9 @@ void JuliaOJIT::publishCIs(ArrayRef<jl_code_instance_t *> CIs, bool Wait)
         if (P)
             P->set_value();
     };
+    std::optional<JuliaTaskDispatcher::cooperative_scope> Scope;
+    if (Wait)
+        Scope.emplace();
     ES.lookup(LookupKind::Static, orc::makeJITDylibSearchOrder(ArrayRef(&JD)),
               std::move(Exports), SymbolState::Ready, std::move(Callback),
               NoDependenciesToRegister);

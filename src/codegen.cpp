@@ -11087,22 +11087,37 @@ void emit_always_inline(jl_codegen_output_t &out,
 // module at once.
 void emit_llvmcall_modules(jl_codegen_output_t &out)
 {
-    // link the dependent llvmcall modules, but switch their function's linkage to internal
+    // link the dependent llvmcall modules, but switch their definitions' linkage to internal
     // so that they don't conflict when they show up in the execution engine.
     if (!out.llvmcall_modules.empty()) {
         auto &M = out.get_module();
         Linker L{M};
-        for (auto &Mod : out.llvmcall_modules) {
+        StringSet<> entry_names;
+        for (const auto &llvmcall : out.llvmcall_modules)
+            entry_names.insert(llvmcall.entry_name);
+        for (auto &[Mod, entry_name] : out.llvmcall_modules) {
             SmallVector<std::string, 1> Exports;
-            for (const auto &F : Mod->functions())
-                if (!F.isDeclaration())
-                    Exports.push_back(F.getName().str());
+            for (auto &symbol : Mod->global_values()) {
+                if (symbol.isDeclaration() || symbol.hasLocalLinkage())
+                    continue;
+                StringRef name = symbol.getName();
+                if (name != entry_name && entry_names.contains(name)) {
+                    symbol.setLinkage(GlobalValue::InternalLinkage);
+                }
+                else if (isa<Function>(symbol)) {
+                    // A definition can resolve an earlier declaration. Isolate it when the
+                    // destination already has a definition with its name.
+                    if (auto *existing = M.getNamedValue(name); existing && !existing->isDeclaration())
+                        symbol.setLinkage(GlobalValue::InternalLinkage);
+                    else
+                        Exports.push_back(name.str());
+                }
+            }
             bool error = L.linkInModule(std::move(Mod));
             assert(!error && "linking llvmcall modules failed");
             (void)error;
-            // local definitions may be gone (the linker drops those that nothing
-            // references) or unnamed, and those are internal already
-            for (auto FN : Exports)
+            // A local definition can be renamed or dropped, so skip its name.
+            for (const auto &FN : Exports)
                 if (Function *F = M.getFunction(FN))
                     F->setLinkage(GlobalVariable::InternalLinkage);
         }

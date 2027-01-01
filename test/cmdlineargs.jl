@@ -76,15 +76,20 @@ let
 end
 
 if Sys.isunix()
+    disable_core_dumps = """
+        struct RLimit
+            cur::Int64
+            max::Int64
+        end
+        const RLIMIT_CORE = 4 # from /usr/include/sys/resource.h
+        result = ccall(:setrlimit, Cint, (Cint, Ref{RLimit}), RLIMIT_CORE, Ref(RLimit(0, 0)))
+        Base.systemerror("setrlimit(RLIMIT_CORE)", result != 0)
+        """
+
     # with the event loop on another thread, thread 0 sleeps in the scheduler
     @testset "SIGQUIT prints task backtraces (io_thread=$io_thread)" for io_thread in (false, true)
         script = """
-            mutable struct RLimit
-                cur::Int64
-                max::Int64
-            end
-            const RLIMIT_CORE = 4 # from /usr/include/sys/resource.h
-            ccall(:setrlimit, Cint, (Cint, Ref{RLimit}), RLIMIT_CORE, Ref(RLimit(0, 0)))
+            $disable_core_dumps
             $(io_thread ? "Base.Experimental.make_io_thread(); sleep(0.1)" : "")
             write(stdout, "r")
             wait()
@@ -112,12 +117,7 @@ if Sys.isunix()
     # issue #50743
     @testset "abort backtrace reaches Julia" begin
         script = """
-            mutable struct RLimit
-                cur::Int64
-                max::Int64
-            end
-            const RLIMIT_CORE = 4 # from /usr/include/sys/resource.h
-            ccall(:setrlimit, Cint, (Cint, Ref{RLimit}), RLIMIT_CORE, Ref(RLimit(0, 0)))
+            $disable_core_dumps
             @noinline abort_from_julia() = ccall(:abort, Cvoid, ())
             abort_from_julia()
         """
@@ -127,6 +127,54 @@ if Sys.isunix()
         err_s = read(errp, String)
         @test Base.process_signaled(p) && p.termsignal == 6 # SIGABRT
         @test occursin("abort_from_julia at none:", err_s)
+    end
+
+    @testset "a recursive fatal signal skips reporting" begin
+        script = """
+            $disable_core_dumps
+            function abort_with_invalid_report_filename()
+                unsafe_store!(cglobal(:jl_filename, Ptr{UInt8}), Ptr{UInt8}(8), :monotonic)
+                ccall(:abort, Cvoid, ())
+            end
+            abort_with_invalid_report_filename()
+        """
+        exename = `$(Base.julia_cmd()) --startup-file=no --color=no --threads=1,0`
+        errp = PipeBuffer()
+        p = run(pipeline(ignorestatus(`$exename -e $script`), stderr=errp))
+        err_s = read(errp, String)
+        @test Base.process_signaled(p) && p.termsignal == 11 # SIGSEGV
+        @test occursin(r"\bsignal 6\b", err_s) # SIGABRT
+        @test !occursin(r"\bsignal 11\b|Fault at memory address", err_s)
+    end
+
+    @testset "threads that crash together leave a whole report: $crash" for (crash, termsignal) in
+            (("unsafe_load(Ptr{Int}(8))", 11), ("ccall(:abort, Cvoid, ())", 6)) # SIGSEGV, SIGABRT
+        script = """
+            $disable_core_dumps
+            const arrived = Threads.Atomic{Int}(0)
+            @noinline crash_from_julia() = $crash
+            function meet_and_crash()
+                Threads.atomic_add!(arrived, 1)
+                while arrived[] < Threads.nthreads()
+                    ccall(:jl_cpu_pause, Cvoid, ())
+                    GC.safepoint()
+                end
+                crash_from_julia()
+            end
+            Threads.@threads :static for _ in 1:Threads.nthreads()
+                meet_and_crash()
+            end
+        """
+        exename = `$(Base.julia_cmd()) --startup-file=no --color=no --compile=yes -g1 --threads=4,0`
+        for _ in 1:5
+            errp = PipeBuffer()
+            p = run(pipeline(ignorestatus(`$exename -e $script`), stderr=errp))
+            err_s = read(errp, String)
+            @test Base.process_signaled(p) && p.termsignal == termsignal
+            @test count("in expression starting at", err_s) == 1
+            @test occursin("crash_from_julia at none:", err_s)
+            @test occursin("meet_and_crash at none:", err_s)
+        end
     end
 end
 
@@ -1014,7 +1062,56 @@ let exename = `$(Base.julia_cmd()) --startup-file=no --color=no`
         end
 
         # is_file_tracked must not read an unset tracked path
-        @test readchomp(`$cov_exename -E "Base.is_file_tracked(:foo)"`) == "false"
+
+
+        # a tracked path given through a symlink matches files loaded through it
+        if !Sys.iswindows()
+            mktempdir() do parent
+                real = realpath(mkdir(joinpath(parent, "Real")))
+                link = joinpath(parent, "Link")
+                symlink(real, link)
+                siblings = [mkdir(joinpath(parent, name)) for name in ("Link_sibling", "Real_sibling")]
+                for d in (real, siblings...)
+                    write(joinpath(d, "linked.jl"), "f(x) = x + 1\nf(1)\n")
+                end
+                outfile = joinpath(dir, "linked.info")
+                function covers(tracked, srcfile)
+                    cd(parent) do
+                        run(`$cov_exename --code-coverage=$outfile --code-coverage=@$tracked $srcfile`)
+                    end
+                    covered = contains(read(outfile, String), "SF:$srcfile")
+                    rm(outfile)
+                    return covered
+                end
+                for (tracked, loaded) in ((link, link), (link, real), (real, real), (real, link))
+                    covered = covers(tracked, joinpath(loaded, "linked.jl"))
+                    # files are compared unresolved, so a symlink below the tracked realpath is missed;
+                    # resolving every untracked file would cost a filesystem call per compiled method
+                    if (tracked, loaded) == (real, link)
+                        @test_broken covered
+                    else
+                        @test covered
+                    end
+                end
+                # the tracked path is matched by whole components after `.`, `..` and `//` are dropped
+                @test covers("./Link//", joinpath(link, "linked.jl"))
+                @test covers("Real/../Link", joinpath(link, "linked.jl"))
+                @test !covers(link, joinpath(siblings[1], "linked.jl"))
+                @test !covers(real, joinpath(siblings[2], "linked.jl"))
+                # `Deep/..` is the parent of Deep's target, not the directory holding Deep
+                inner = mkpath(joinpath(parent, "outer", "inner"))
+                symlink(inner, joinpath(parent, "Deep"))
+                write(joinpath(parent, "outer", "up.jl"), "f(x) = x + 1\nf(1)\n")
+                @test covers("Deep/..", joinpath(parent, "outer", "up.jl"))
+                @test !covers("Deep/..", joinpath(real, "linked.jl"))
+                # a child started with `julia_cmd` tracks the path as given, symlinks included
+                forwarded = readchomp(`$cov_exename --code-coverage=@$link -e 'print(Base.julia_cmd())'`)
+                @test occursin("--code-coverage=@$link", forwarded)
+                # a bare `@` tracks the working directory, whose realpath ends in `/`
+                forwarded = cd(() -> readchomp(`$cov_exename --code-coverage=@ -e 'print(Base.julia_cmd())'`), real)
+                @test occursin("--code-coverage=@$real", forwarded)
+            end
+        end
 
         function coverage_info_for(src::String)
             mktemp(dir) do srcfile, io

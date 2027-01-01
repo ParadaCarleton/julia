@@ -960,13 +960,15 @@ static jl_cgval_t emit_llvmcall(jl_codectx_t &ctx, jl_value_t **args, size_t nar
     bool retboxed;
     Type *rettype = julia_type_to_llvm(ctx, rtt, &retboxed);
 
-    // Make sure to find a unique name
     std::string ir_name;
-    while (true) {
-        ir_name = ctx.emission_context.make_name(ctx.f->getName().str() + "u");
-        if (jl_Module->getFunction(ir_name) == NULL)
-            break;
-    }
+    auto make_ir_name = [&](const Module *source) {
+        std::string prefix = ctx.f->getName().str() + "u";
+        std::string name;
+        do {
+            name = ctx.emission_context.make_name(prefix);
+        } while (jl_Module->getNamedValue(name) || (source && source->getNamedValue(name)));
+        return name;
+    };
 
     // generate a temporary module that contains our IR
     std::unique_ptr<Module> Mod;
@@ -974,6 +976,7 @@ static jl_cgval_t emit_llvmcall(jl_codectx_t &ctx, jl_value_t **args, size_t nar
     Function *f;
     if (entry == NULL) {
         // we only have function IR, which we should put in a function
+        ir_name = make_ir_name(nullptr);
 
         // stringify arguments
         std::string arguments;
@@ -1102,7 +1105,12 @@ static jl_cgval_t emit_llvmcall(jl_codectx_t &ctx, jl_value_t **args, size_t nar
             JL_GC_POP();
             return jl_cgval_t();
         }
-        assert(!f->isDeclaration());
+        if (f->isDeclaration()) {
+            emit_error(ctx, "Module IR entry function must be defined");
+            JL_GC_POP();
+            return jl_cgval_t();
+        }
+        ir_name = make_ir_name(Mod.get());
         f->setName(ir_name);
     }
 
@@ -1201,28 +1209,26 @@ static jl_cgval_t emit_llvmcall(jl_codectx_t &ctx, jl_value_t **args, size_t nar
                            jl_Module->getOverrideStackAlignment())));
 
     // verify the definition
-    Function *def = Mod->getFunction(ir_name);
-    assert(def);
     std::string message = "Malformed LLVM function: \n";
     raw_string_ostream stream(message);
-    if (verifyFunction(*def, &stream)) {
+    if (verifyFunction(*f, &stream)) {
         emit_error(ctx, stream.str());
         JL_GC_POP();
         return jl_cgval_t();
     }
-    def->setLinkage(GlobalVariable::LinkOnceODRLinkage);
+    f->setLinkage(GlobalValue::LinkOnceODRLinkage);
 
     // generate a call
-    FunctionType *decl_typ = FunctionType::get(rettype, argtypes, def->isVarArg());
-    Function *decl = Function::Create(decl_typ, def->getLinkage(), def->getAddressSpace(),
-                                      def->getName(), jl_Module);
-    decl->setAttributes(def->getAttributes());
+    FunctionType *decl_typ = FunctionType::get(rettype, argtypes, f->isVarArg());
+    Function *decl = Function::Create(decl_typ, f->getLinkage(), f->getAddressSpace(),
+                                      f->getName(), jl_Module);
+    decl->setAttributes(f->getAttributes());
     CallInst *inst = ctx.builder.CreateCall(decl, argvals);
 
     // save the module to be linked later.
     // we cannot do this right now, because linking mutates the destination module,
     // which might invalidate LLVM values cached in cgval_t's (specifically constant arrays)
-    ctx.emission_context.llvmcall_modules.push_back(std::move(Mod));
+    ctx.emission_context.llvmcall_modules.push_back({std::move(Mod), std::move(ir_name)});
 
     JL_GC_POP();
 

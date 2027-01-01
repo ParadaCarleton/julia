@@ -1,4 +1,4 @@
-LINEARALGEBRA_BRANCH = release-1.14
-LINEARALGEBRA_SHA1 = 39f5b3e0599fafa7615bac0e15934682cc5ca27b
-LINEARALGEBRA_GIT_URL := https://github.com/JuliaLang/LinearAlgebra.jl.git
-LINEARALGEBRA_TAR_URL = https://api.github.com/repos/JuliaLang/LinearAlgebra.jl/tarball/$1
+LINEARALGEBRA_BRANCH = structured-broadcasts-1.14
+LINEARALGEBRA_SHA1 = 19da899faab8ceb3e4ed4ca2a2bfd1c2a386be7d
+LINEARALGEBRA_GIT_URL := https://github.com/ParadaCarleton/LinearAlgebra.jl.git
+LINEARALGEBRA_TAR_URL = https://api.github.com/repos/ParadaCarleton/LinearAlgebra.jl/tarball/$1

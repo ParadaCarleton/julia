@@ -945,6 +945,10 @@ void *mach_profile_listener(void *arg)
         // sample each thread, round-robin style in reverse order
         // (so that thread zero gets notified last)
         int keymgr_locked = jl_lock_profile_mach(0);
+        if (!jl_profile_sampling_begin()) {
+            jl_unlock_profile_mach(0, keymgr_locked);
+            continue;
+        }
         int nthreads = jl_atomic_load_acquire(&jl_n_threads);
         if (profile_all_tasks) {
             // Don't take the stackwalk lock here since it's already taken in `jl_rec_backtrace`
@@ -958,6 +962,7 @@ void *mach_profile_listener(void *arg)
                 jl_profile_thread_mach(i);
             }
         }
+        jl_profile_sampling_end();
         jl_unlock_profile_mach(0, keymgr_locked);
         if (profile_running) {
             jl_check_profile_autostop();
