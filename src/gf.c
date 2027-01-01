@@ -1900,7 +1900,9 @@ static void cache_insert(
                     jl_atomic_store_relaxed(&newmeth->dispatch_status, METHOD_SIG_LATEST_ONLY);
                 }
                 if (unconstrained_max) {
-                    jl_atomic_store_relaxed(&newentry->max_world, ~(size_t)0);
+                    // keep the end that `jl_add_codeinsts_to_jit` can have given the entry since
+                    size_t expected = max_valid;
+                    jl_atomic_cmpswap_relaxed(&newentry->max_world, &expected, ~(size_t)0);
                 }
             }
             JL_UNLOCK(&world_counter_lock);
@@ -3073,7 +3075,9 @@ static int invalidate_mt_cache(jl_typemap_entry_t *oldentry, void *closure0) JL_
 {
     struct invalidate_mt_env *env = (struct invalidate_mt_env*)closure0;
     JL_GC_PROMISE_ROOTED(env->newentry_sig);
-    if (jl_atomic_load_relaxed(&oldentry->max_world) == ~(size_t)0) {
+    size_t world = jl_atomic_load_acquire(&jl_world_counter); // before `max_world`, which `cache_insert` extends in this world only
+    size_t max_world = jl_atomic_load_relaxed(&oldentry->max_world);
+    if (max_world >= world && max_world != env->max_world) {
         jl_method_instance_t *mi = oldentry->func.linfo;
         int intersects = 0;
         jl_method_instance_t **d = (jl_method_instance_t**)jl_array_ptr_data(env->shadowed);
