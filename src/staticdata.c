@@ -2103,7 +2103,8 @@ static void jl_write_values(jl_serializer_state *s) JL_CANSAFEPOINT JL_GC_DISABL
             else if (jl_is_method_instance(v)) {
                 assert(f == s->s);
                 jl_method_instance_t *newmi = (jl_method_instance_t*)&f->buf[reloc_offset];
-                jl_atomic_store_relaxed(&newmi->flags, 0);
+                // a full image keeps the dispatch cache, so keep the mark of its entries
+                jl_atomic_store_relaxed(&newmi->flags, jl_atomic_load_relaxed(&newmi->flags) & JL_MI_FLAGS_MASK_IN_DISPATCH_CACHE);
                 if (s->incremental) {
                     jl_atomic_store_relaxed(&newmi->dispatch_status, 0);
                 }

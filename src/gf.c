@@ -1941,6 +1941,8 @@ static jl_method_instance_t *cache_result(
     if (jl_is_builtinfunc(definition)) {
         newmeth = jl_atomic_load_relaxed(&definition->unspecialized);
         assert(newmeth != NULL); // handle builtin methods de-specialization (for invoke, or if the global cache entry somehow gets lost)
+        if (mc)
+            jl_atomic_fetch_or_relaxed(&newmeth->flags, JL_MI_FLAGS_MASK_IN_DISPATCH_CACHE);
         jl_tupletype_t *cachett = (jl_tupletype_t*)definition->sig;
         jl_datatype_t *simplett = NULL;
         jl_typemap_entry_t *newentry = jl_typemap_alloc(cachett, simplett, jl_emptysvec, (jl_value_t*)newmeth, min_valid, max_valid);
@@ -1984,6 +1986,8 @@ static void recache_method(
 {
     // caller must hold the parent->writelock, which this releases
     assert(jl_egal((jl_value_t*)sparams, (jl_value_t*)newmeth->sparam_vals));
+    if (mc && newmeth == jl_atomic_load_relaxed(&definition->unspecialized))
+        jl_atomic_fetch_or_relaxed(&newmeth->flags, JL_MI_FLAGS_MASK_IN_DISPATCH_CACHE);
     int8_t offs = mc ? jl_cachearg_offset() : 1;
     // check each cache this might be present in, and update it there
     // TODO: should/how do we check min/max valid on the previous entry before updating to newmeth?
@@ -4466,13 +4470,9 @@ static void record_dispatch_statement(jl_method_instance_t *mi) JL_CANSAFEPOINT
 static void record_dispatch_statement_on_first_dispatch(jl_method_instance_t *mfunc) JL_CANSAFEPOINT {
     uint8_t force_trace_dispatch = jl_atomic_load_relaxed(&jl_force_trace_dispatch_enabled);
     if (force_trace_dispatch || jl_options.trace_dispatch != NULL) {
-        uint8_t miflags = jl_atomic_load_relaxed(&mfunc->flags);
-        uint8_t was_dispatched = miflags & JL_MI_FLAGS_MASK_DISPATCHED;
-        if (!was_dispatched) {
-            miflags |= JL_MI_FLAGS_MASK_DISPATCHED;
-            jl_atomic_store_relaxed(&mfunc->flags, miflags);
+        uint8_t miflags = jl_atomic_fetch_or_relaxed(&mfunc->flags, JL_MI_FLAGS_MASK_DISPATCHED);
+        if (!(miflags & JL_MI_FLAGS_MASK_DISPATCHED))
             record_dispatch_statement(mfunc);
-        }
     }
 }
 
@@ -4540,6 +4540,9 @@ JL_DLLEXPORT void jl_add_codeinsts_to_jit(jl_array_t *codeinsts, jl_array_t *src
         jl_method_t *m = mi->def.method;
         jl_method_instance_t *unspecialized = jl_atomic_load_relaxed(&m->unspecialized);
         if (unspecialized == NULL)
+            continue;
+        // The search below visits the whole dispatch cache with its lock held
+        if (!(jl_atomic_load_relaxed(&unspecialized->flags) & JL_MI_FLAGS_MASK_IN_DISPATCH_CACHE))
             continue;
         if (!shadowed)
             shadowed = jl_alloc_vec_any(1);
@@ -5103,8 +5106,7 @@ JL_DLLEXPORT jl_value_t *jl_get_compile_hint_specialization(jl_tupletype_t *type
 
 JL_DLLEXPORT void jl_compile_method_instance(jl_method_instance_t *mi, jl_tupletype_t *types, size_t world)
 {
-    uint8_t miflags = jl_atomic_load_relaxed(&mi->flags) | JL_MI_FLAGS_MASK_PRECOMPILED;
-    jl_atomic_store_relaxed(&mi->flags, miflags);
+    jl_atomic_fetch_or_relaxed(&mi->flags, JL_MI_FLAGS_MASK_PRECOMPILED);
     if (jl_generating_output()) {
         jl_atomic_store_relaxed(&mi->precompile, 1);
         jl_push_newly_inferred((jl_value_t*)mi);
@@ -5649,13 +5651,9 @@ jl_value_t *jl_gf_invoke_by_method(jl_method_t *method, jl_value_t *gf, jl_value
     JL_GC_PROMISE_ROOTED(mfunc);
     uint8_t force_trace_dispatch = jl_atomic_load_relaxed(&jl_force_trace_dispatch_enabled);
     if (force_trace_dispatch || jl_options.trace_dispatch != NULL) {
-        uint8_t miflags = jl_atomic_load_relaxed(&mfunc->flags);
-        uint8_t was_dispatched = miflags & JL_MI_FLAGS_MASK_DISPATCHED;
-        if (!was_dispatched) {
-            miflags |= JL_MI_FLAGS_MASK_DISPATCHED;
-            jl_atomic_store_relaxed(&mfunc->flags, miflags);
+        uint8_t miflags = jl_atomic_fetch_or_relaxed(&mfunc->flags, JL_MI_FLAGS_MASK_DISPATCHED);
+        if (!(miflags & JL_MI_FLAGS_MASK_DISPATCHED))
             record_dispatch_statement(mfunc);
-        }
     }
     size_t world = jl_current_task->world_age;
     return _jl_invoke(gf, args, nargs - 1, mfunc, world, TRIGGER_INVOKE);

@@ -885,3 +885,35 @@ let (match, worlds) = Core.Compiler._findsup(Tuple{typeof(ambigpair_f), Int, Int
     @test match === nothing
     @test worlds.min_world > wc_ambigpair
 end
+
+module GenericThenCompiled
+macro pair(x)
+    return (x, 1)
+end
+const pair_macro = var"@pair"
+end
+@testset "compiled code ends the dispatch entries of the generic version" begin
+    function valid_entries(mi)
+        entry_ends = UInt[]
+        cache = Core.methodtable.cache.leafcache
+        for i in filter(i -> isassigned(cache, i), eachindex(cache))
+            entry = cache[i]
+            while entry isa Core.TypeMapEntry
+                entry.func === mi && push!(entry_ends, entry.max_world)
+                entry = entry.next
+            end
+        end
+        return count(==(typemax(UInt)), entry_ends)
+    end
+    (; pair_macro) = GenericThenCompiled
+    args = (LineNumberNode(1), Main, 2)
+    # a macro is not inferred before a call, so it runs through its generic version
+    @test Base.inferencebarrier(pair_macro)(args...) == (2, 1)
+    generic = only(methods(pair_macro)).unspecialized
+    @test valid_entries(generic) == 1
+    mi = Base.method_instance(pair_macro, typeof(args))
+    code = Base.Compiler.typeinf_ext_toplevel(mi, Base.get_world_counter(), Base.Compiler.SOURCE_MODE_ABI)
+    @test code isa Core.CodeInstance
+    @test valid_entries(generic) == 0
+    @test Base.inferencebarrier(pair_macro)(args...) == (2, 1)
+end
