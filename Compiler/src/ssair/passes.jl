@@ -418,7 +418,7 @@ function lift_leaves(compact::IncrementalCompact, field::Int,
                 lift_arg!(compact, leaf, cache_key, def, 1+field, lifted_leaves)
                 continue
             elseif isexpr(def, :new)
-                typ = unwrap_unionall(widenconst(types(compact)[leaf]))
+                typ = unwrap_unionall(widenconst_split(types(compact)[leaf]))
                 (isa(typ, DataType) && !isabstracttype(typ)) || return nothing
                 if ismutabletype(typ)
                     isconst(typ, field) || return nothing
@@ -590,6 +590,7 @@ function lift_comparison!(::typeof(isa), compact::IncrementalCompact,
     length(args) == 3 || return
     cmp = argextype(args[3], compact)
     val = args[2]
+    isa_nothrow(𝕃ₒ, argextype(val, compact), cmp) || return # the call must stay to throw
     lift_comparison_leaves!(isa_tfunc, compact, val, cmp, idx, 𝕃ₒ)
 end
 
@@ -1286,6 +1287,20 @@ function update_scope_mapping!(scope_mapping, bb, val)
     scope_mapping[bb] = val
 end
 
+# Inference may have narrowed a field read further than the type `val_t` of the value `val`
+# that SROA forwards to it, e.g. after an `isa` check on the field. Return the `PiNode` that
+# keeps that type to replace the read with, and the type of the `PiNode`, or `nothing` if
+# `val` itself can replace the read.
+function narrow_forwarded_value(@nospecialize(val), @nospecialize(val_t), @nospecialize(read_t))
+    val_wt, read_wt = widenconst_split(val_t), widenconst_split(read_t)
+    val_wt <: read_wt && return nothing
+    read_wt <: val_wt && return Pair{PiNode,Any}(PiNode(val, read_t), read_t)
+    # Neither type contains the other: keep what both say.
+    meet_t = typeintersect(val_wt, read_wt)
+    meet_t === Union{} && return nothing # the read is unreachable
+    return Pair{PiNode,Any}(PiNode(val, meet_t), meet_t)
+end
+
 """
     sroa_pass!(ir::IRCode) -> newir::IRCode
 
@@ -1549,7 +1564,17 @@ function sroa_pass!(ir::IRCode, inlining::Union{Nothing,InliningState}=nothing)
 
         should_delete_node = false
         line = compact[SSAValue(idx)][:line]
-        if lifted_val !== nothing && !⊑(𝕃ₒ, compact[SSAValue(idx)][:type], result_t)
+        stmt_t = compact[SSAValue(idx)][:type]
+        narrowed = lifted_val === nothing ? nothing :
+            narrow_forwarded_value(lifted_val.val, result_t, stmt_t)
+        if narrowed !== nothing
+            new_stmt, new_t = narrowed
+            compact[idx] = new_stmt
+            if new_t !== stmt_t # typed with the meet of both types
+                compact[SSAValue(idx)][:type] = new_t
+                add_flag!(compact[SSAValue(idx)], IR_FLAG_REFINED)
+            end
+        elseif lifted_val !== nothing && !⊑(𝕃ₒ, stmt_t, result_t)
             compact[idx] = lifted_val.val
             compact[SSAValue(idx)][:type] = result_t
             add_flag!(compact[SSAValue(idx)], IR_FLAG_REFINED)
@@ -1999,6 +2024,16 @@ function sroa_mutables!(ir::IRCode, defuses::IdDict{Int,Tuple{SPCSet,SSADefUse}}
                     end
                     ir[phinodes[b]][:type] = result_t
                 end
+                # keep the types inference narrowed the reads to, which we can check
+                # only now that the types of the inserted phis are known
+                for use in du.uses
+                    use.kind === :getfield || continue
+                    inst = ir[SSAValue(use.idx)]
+                    val = inst[:stmt]
+                    narrowed = narrow_forwarded_value(val, argextype(val, ir), inst[:type])
+                    narrowed === nothing && continue
+                    inst[:stmt], inst[:type] = narrowed
+                end
             end
             all_eliminated || continue
             # all "usages" (i.e. `getfield` and `isdefined` calls) are eliminated,
@@ -2379,10 +2414,11 @@ function compute_preds(bbs::Vector{BasicBlock}, result_bbs::Vector{Int}, bb_rena
             continue
         end
         r = bb_rename_pred[pred]
-        (r == -2 || r == -1) && continue
+        r == -2 && continue
         if r == -3
             prepend!(preds, bbs[pred].preds)
         else
+            @assert r > 0
             push!(res, r)
         end
     end
@@ -2583,9 +2619,9 @@ function cfg_simplify!(ir::IRCode)
     # Figure out how predecessors should be renamed
     for i = 1:length(bbs)
         if merged_succ[i] != 0
-            # Block `i` should no longer be a predecessor (before renaming)
-            # because it is being merged with its sole successor
-            bb_rename_pred[i] = -1
+            # Block `i` is merged into its sole successor, so it is no longer a
+            # predecessor. It stays 0 (or -2 if unreachable): compaction takes a
+            # negative value to mean that the block's statements are dropped.
             continue
         end
         pred = i
@@ -2701,7 +2737,7 @@ function cfg_simplify!(ir::IRCode)
                             else
                                 resize!(values, length(values)+1)
                             end
-                        elseif new_edge == -1
+                        elseif new_edge == 0
                             @assert length(phi.edges) == 1
                             if isassigned(phi.values, old_index)
                                 val = process_phinode_value(phi.values, old_index, late_fixup, already_inserted, compact.result_idx, ssa_rename, used_ssas, new_new_used_ssas, true, nothing)

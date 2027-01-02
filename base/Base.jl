@@ -308,6 +308,7 @@ include("pkgid.jl")
 include("toml/toml.jl")
 include("linking.jl")
 include("loading.jl")
+include("loading_cache.jl")
 
 # BinaryPlatforms, used by Artifacts.  Needs `Sort`.
 include("binaryplatforms.jl")
@@ -330,7 +331,7 @@ include(@__MODULE__, string(DATAROOT, "julia/JuliaSyntax/src/JuliaSyntax.jl"))
 JuliaSyntax.enable_in_core!(true; freeze_world_age=false)
 
 include(@__MODULE__, string(DATAROOT, "julia/JuliaLowering/src/JuliaLowering.jl"))
-JuliaLowering.activate!(false; freeze_world_age=false)
+JuliaLowering.activate!(true; freeze_world_age=false)
 
 # Documentation -- should always be included last in sysimg.
 include("docs/Docs.jl")
@@ -393,7 +394,9 @@ end
 function start_profile_listener()
     cond = AsyncCondition()
     uv_unref(cond.handle)
-    t = errormonitor(Threads.@spawn(profile_printing_listener(cond)))
+    # on the interactive pool, so that exit() is not held up by a busy default pool
+    # (e.g. a REPL hint task inferring a slow call)
+    t = errormonitor(Threads.@spawn :interactive profile_printing_listener(cond))
     atexit() do
         # destroy this callback when exiting
         ccall(:jl_set_peek_cond, Cvoid, (Ptr{Cvoid},), C_NULL)
@@ -422,6 +425,9 @@ function __init__()
     init_debuginfo_source_paths()
     append!(empty!(_sysimage_modules), keys(loaded_modules))
     empty!(loaded_precompiles) # If we load a packageimage when building the image this might not be empty
+    empty!(loaded_cachefile_locks) # opened by the process that built the image
+    empty!(session_build_locks)
+    atexit(release_cachefile_locks)
     empty!(checksums_valid)
     for mod in loaded_modules_order
         push!(get!(Vector{Module}, loaded_precompiles, PkgId(mod)), mod)

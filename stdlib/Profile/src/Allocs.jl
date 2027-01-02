@@ -28,6 +28,7 @@ struct RawAlloc
     size::Csize_t
     task::Ptr{Cvoid}
     timestamp::UInt64
+    count::Cdouble
 end
 
 # matches jl_profile_allocs_raw_results_t on the C side
@@ -43,7 +44,11 @@ Profile allocations that happen during `expr`, returning the result of `expr`. U
 
 A sample rate of 1.0 will record everything; 0.0 will record nothing.
 
-```julia
+    Profile.Allocs.@profile bytes_per_sample=2^20 expr
+
+Record an allocation of `size` bytes with probability `min(1, size / bytes_per_sample)`. See [`Profile.Allocs.start`](@ref).
+
+```julia-repl
 julia> Profile.Allocs.@profile sample_rate=0.01 peakflops()
 1.03733270279065e11
 
@@ -92,13 +97,34 @@ const allocs_lock = Base.ReentrantLock()
 
 """
     Profile.Allocs.start(; sample_rate::Real)
+    Profile.Allocs.start(; bytes_per_sample::Real)
 
-Begin recording allocations with the given sample rate
-A sample rate of 1.0 will record everything; 0.0 will record nothing.
+Begin recording allocations. Pass exactly one keyword:
+
+- `sample_rate` records each allocation with the same probability, whatever its size.
+  A sample rate of 1.0 will record everything; 0.0 will record nothing.
+- `bytes_per_sample` records an allocation of `size` bytes with probability
+  `min(1, size / bytes_per_sample)`. An allocation of `bytes_per_sample` or more is always
+  recorded, and each smaller one that is recorded stands for `bytes_per_sample` bytes. Use it
+  to find where bytes are allocated: with a low `sample_rate`, a few large allocations decide
+  the result.
+
+The `count` of a recorded allocation is the number of allocations it stands for, so
+`sum(a -> a.count * a.size, Profile.Allocs.fetch().allocs)` estimates the bytes allocated.
 """
-function start(; sample_rate::Real)
+function start(; sample_rate::Union{Real,Nothing}=nothing, bytes_per_sample::Union{Real,Nothing}=nothing)
+    (sample_rate === nothing) == (bytes_per_sample === nothing) &&
+        throw(ArgumentError("pass exactly one of `sample_rate` and `bytes_per_sample`"))
+    if bytes_per_sample !== nothing
+        0 < bytes_per_sample < Inf ||
+            throw(ArgumentError("`bytes_per_sample` must be positive and finite, got $bytes_per_sample"))
+    end
     @lock allocs_lock begin
-        ccall(:jl_start_alloc_profile, Cvoid, (Cdouble,), Float64(sample_rate))
+        if bytes_per_sample === nothing
+            ccall(:jl_start_alloc_profile, Cvoid, (Cdouble,), Float64(sample_rate))
+        else
+            ccall(:jl_start_alloc_profile_by_size, Cvoid, (Cdouble,), Float64(bytes_per_sample))
+        end
     end
 end
 
@@ -147,7 +173,12 @@ struct Alloc
     size::Int
     task::Ptr{Cvoid} # N.B. unrooted, may not be valid
     timestamp::UInt64
+    count::Float64 # allocations this sample stands for
 end
+
+Alloc(type, stacktrace, size, task, timestamp) = Alloc(type, stacktrace, size, task, timestamp, 1.0)
+
+estimated_bytes(a::Alloc) = round(Int, a.count * a.size)
 
 struct AllocResults
     allocs::Vector{Alloc}
@@ -225,7 +256,8 @@ function decode(raw_results::RawResults)::AllocResults
             stacktrace_memoized(cache, trace),
             UInt(raw.size),
             raw.task,
-            raw.timestamp
+            raw.timestamp,
+            raw.count
         )
     end
     return AllocResults(allocs)
@@ -354,7 +386,7 @@ function parse_flat(::Type{T}, data::Vector{Alloc}, C::Bool) where T
     for r in data
         first = true
         gen += 1
-        nb = r.size # or 1 for counting
+        nb = estimated_bytes(r) # or 1 for counting
         totalbytes += nb
         for frame in r.stacktrace
             !C && frame.from_c && continue
@@ -398,7 +430,7 @@ function tree!(root::StackFrameTree{T}, all::Vector{Alloc}, C::Bool, recur::Symb
     build = Dict{T, StackFrameTree{T}}()
     for r in all
         first = true
-        nb = r.size # or 1 for counting
+        nb = estimated_bytes(r) # or 1 for counting
         root.recur = 0
         root.count += nb
         parent = root

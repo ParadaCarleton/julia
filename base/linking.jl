@@ -102,7 +102,9 @@ function ld(; strict_definitions::Bool = false)
     elseif Sys.isapple()
         flavor = "darwin"
         arch = Sys.ARCH == :aarch64 ? :arm64 : Sys.ARCH
-        default_args = `-arch $arch -platform_version macos $(Base.MACOS_PRODUCT_VERSION) $(Base.MACOS_PLATFORM_VERSION)`
+        # `-fixup_chains` is needed because Julia's package image loader does not support
+        # the older LC_DYLD_INFO format (default in LLD for macOS ≤12)
+        default_args = `-arch $arch -platform_version macos $(Base.MACOS_PRODUCT_VERSION) $(Base.MACOS_PLATFORM_VERSION) -fixup_chains`
         if !strict_definitions
             default_args = `$default_args -undefined dynamic_lookup`
         end
@@ -208,7 +210,7 @@ function link_image_cmd(path, out; is_sysimage::Bool = false, debug_runtime::Boo
     crtend = String[]
     @static if Sys.iswindows()
         # From `x86_64-w64-mingw32-gcc -shared -Wl,--verbose`.
-        append!(LIBS,     String["-lopenlibm"])
+        append!(LIBS,     String["-lopenlibm", "-latomic"])
         # libmsvcrt-os.a contains MinGW CRT objects that can refer back to
         # libmingw32.a/libmingwex.a; keep the selected CRT last.
         append!(LIBS,     String["-lmingw32", "-lgcc_s", "-lgcc", "-lmoldname", "-lmingwex", "-lmsvcrt-os", "-lmingw32", "-lmingwex", "-lmsvcrt-os", "-lkernel32"])

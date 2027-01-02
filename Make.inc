@@ -14,6 +14,10 @@
 # Set to zero to turn off extra precompile (e.g. for the REPL)
 JULIA_PRECOMPILE ?= 1
 
+# Set to zero to write the heap of the system image into sys.$(SHLIB_EXT) instead of
+# sys.$(SHLIB_EXT).ji beside it
+SPLIT_SYSIMAGE ?= 1
+
 # Set to 1 to compile coverage instrumentation into the sysimage and the
 # stdlib pkgimages. The resulting images collect coverage without recompiling
 # any image code when run with `--code-coverage` in the default `hit` mode,
@@ -662,12 +666,12 @@ export MACOSX_DEPLOYMENT_TARGET=$(MACOSX_VERSION_MIN)
 endif
 endif
 
-# Conditional setting of RELRO flag for enhanced security on Linux builds.
+# Conditional setting of RELRO flag for enhanced security on Linux and FreeBSD builds.
 # RELRO (Read-Only Relocations) is a security feature that marks certain sections
 # of the binary as read-only to prevent exploitation techniques like
 # GOT (Global Offset Table) overwriting attacks.
-ifeq ($(OS),Linux)
-    RELRO_FLAG := -Wl,-z,relro
+ifneq (,$(filter $(OS),Linux FreeBSD))
+    RELRO_FLAG := -Wl,-z,relro -Wl,-z,now
 else
     RELRO_FLAG :=
 endif
@@ -1358,9 +1362,33 @@ endif
 endif
 
 
+# Unwind with framehop (deps/framehopunwind.mk). On by default on aarch64, except with
+# musl, which LibFramehopUnwind_jll does not cover.
+ifeq ($(ARCH)-$(DISABLE_LIBUNWIND),aarch64-0)
+ifneq ($(filter $(OS),Linux Darwin),)
+ifeq (,$(findstring musl,$(shell $(CC) -dumpmachine 2>/dev/null)))
+USE_FRAMEHOP ?= 1
+endif
+endif
+endif
+USE_FRAMEHOP ?= 0
+FRAMEHOPUNWIND :=
+ifeq ($(USE_FRAMEHOP), 1)
+ifeq ($(filter $(OS)-$(ARCH),Linux-x86_64 Linux-aarch64 FreeBSD-x86_64 Darwin-x86_64 Darwin-aarch64),)
+$(error USE_FRAMEHOP=1 is not supported on $(OS)-$(ARCH))
+endif
+ifneq ($(DISABLE_LIBUNWIND), 0)
+$(error USE_FRAMEHOP=1 cannot be combined with DISABLE_LIBUNWIND=1)
+endif
+FRAMEHOPUNWIND := -lframehopunwind
+JCPPFLAGS_COMMON += -DJL_USE_FRAMEHOP
+endif
+
 ifeq ($(OS),WINNT)
 LIBUNWIND:=
 else ifneq ($(DISABLE_LIBUNWIND), 0)
+LIBUNWIND:=
+else ifeq ($(USE_FRAMEHOP), 1)
 LIBUNWIND:=
 else
 LIBUNWIND:=-lunwind
@@ -1534,6 +1562,7 @@ endif
 
 # Auto-detect triplet once, create different versions that we use as defaults below for each BB install target
 FC_VERSION := $(shell $(FC) -dM -E - < /dev/null 2>/dev/null | grep __GNUC__ | cut -d' ' -f3)
+FC_OR_CC_VERSION := $(FC_VERSION)
 ifeq ($(USEGCC)$(FC_VERSION),1)
 FC_OR_CC_VERSION := $(shell $(CC) -dumpfullversion -dumpversion 2>/dev/null | cut -d'.' -f1)
 # n.b. clang's __GNUC__ macro pretends to be gcc 4.2.1, so leave it as the empty string here if the compiler is not certain to be GCC
@@ -1583,7 +1612,7 @@ CSL_NEXT_GLIBCXX_VERSION=GLIBCXX_3\.4\.35|GLIBCXX_3\.5\.|GLIBCXX_4\.
 # Note: we explicitly _do not_ define `CSL` here, since it requires some more
 # advanced techniques to decide whether it should be installed from a BB source
 # or not.  See `deps/csl.mk` for more detail.
-BB_PROJECTS := BLASTRAMPOLINE OPENBLAS LLVM LIBSUITESPARSE OPENLIBM GMP OPENSSL LIBSSH2 NGHTTP2 MPFR CURL LIBGIT2 PCRE LIBUV LIBUNWIND DSFMT OBJCONV ZLIB ZSTD P7ZIP LLD LIBTRACYCLIENT BOLT LIBPICOSAT
+BB_PROJECTS := BLASTRAMPOLINE OPENBLAS LLVM LIBSUITESPARSE OPENLIBM GMP OPENSSL LIBSSH2 NGHTTP2 MPFR CURL LIBGIT2 PCRE LIBUV LIBUNWIND DSFMT OBJCONV ZLIB ZSTD P7ZIP LLD LIBTRACYCLIENT BOLT LIBPICOSAT FRAMEHOPUNWIND
 
 define SET_BB_DEFAULT
 # First, check to see if BB is disabled on a global setting
@@ -1771,8 +1800,7 @@ WIN_LD_EXE_CRT_START := $(build_private_libdir)/crt2.o $(build_private_libdir)/c
 WIN_LD_CRT_END_OBJ := $(build_private_libdir)/crtend.o
 WIN_LD_CRT_END := $(WIN_MINGW_CRT_LIBS) $(WIN_LD_CRT_END_OBJ)
 WIN_LD_STDCXX := $(build_shlibdir)/$(call versioned_libname,libstdc++,6)
-WIN_LD_ATOMIC := $(build_shlibdir)/$(call versioned_libname,libatomic,1)
-WIN_SYSTEM_LIBS := -lpsapi -lkernel32 -lws2_32 -liphlpapi -lwinmm -ldbghelp -luserenv -lsecur32 -lsynchronization $(WIN_LD_ATOMIC) -lole32
+WIN_SYSTEM_LIBS := -lpsapi -lkernel32 -lws2_32 -liphlpapi -lwinmm -ldbghelp -luserenv -lsecur32 -lsynchronization -latomic -lole32
 DLLTOOL := $(CROSS_COMPILE)dlltool
 ifeq ($(BINARY),64)
 DLLTOOL_MACHINE := i386:x86-64
@@ -2142,7 +2170,7 @@ JL_RUNTIME_LIBS-$(USE_SYSTEM_GMP) += libgmp
 JL_RUNTIME_LIBS-$(USE_SYSTEM_MPFR) += libmpfr
 JL_RUNTIME_LIBS-$(USE_SYSTEM_ZLIB) += libz
 JL_RUNTIME_LIBS-$(USE_SYSTEM_ZSTD) += libzstd
-ifneq ($(OS),WINNT)
+ifneq ($(LIBUNWIND),)
 JL_RUNTIME_LIBS-$(USE_SYSTEM_LIBUNWIND) += libunwind
 endif
 ifeq ($(USE_SYSTEM_LIBM),0)
@@ -2173,6 +2201,9 @@ JL_RUNTIME_LIBS-0 += libTracyClient
 endif
 ifeq (${USE_THIRD_PARTY_GC},mmtk)
 JL_RUNTIME_LIBS-0 += libmmtk_julia
+endif
+ifeq ($(USE_FRAMEHOP),1)
+JL_RUNTIME_LIBS-0 += libframehopunwind
 endif
 JL_RUNTIME_LIBS = $(JL_RUNTIME_LIBS-0) $(JL_RUNTIME_LIBS-1)
 

@@ -63,8 +63,12 @@ uv_sem_t gc_sweep_assists_needed;
 _Atomic(int) gc_n_threads_sweeping_per_thread;
 // counter for sharing work in the per-thread sweep
 _Atomic(int) gc_ptls_sweep_idx;
-// counter for round robin of giving back stack pages to the OS
-_Atomic(int) gc_stack_free_idx;
+// whether this stack sweep gives idle pooled stacks back
+static int gc_trim_stack_pools;
+// when idle pooled stacks were last given back
+static uint64_t gc_last_stack_trim_time;
+// pooled stacks count as idle once unused for this long
+#define STACK_POOL_TRIM_INTERVAL_NS (1000 * 1000 * 1000)
 
 // Tag for sentinel nodes in bigval list
 uintptr_t gc_bigval_sentinel_tag;
@@ -239,6 +243,12 @@ static void gc_sync_all_caches(jl_ptls_t ptls) JL_NOTSAFEPOINT
     }
 }
 
+// Without parallel marker threads, nothing races with the thread that marks
+STATIC_INLINE int gc_mark_is_serial(void) JL_NOTSAFEPOINT
+{
+    return jl_n_markthreads == 0;
+}
+
 // Atomically set the mark bit for object and return whether it was previously unmarked
 FORCE_INLINE int gc_try_setmark_tag(jl_taggedvalue_t *o, uint8_t mark_mode) JL_NOTSAFEPOINT
 {
@@ -261,6 +271,11 @@ FORCE_INLINE int gc_try_setmark_tag(jl_taggedvalue_t *o, uint8_t mark_mode) JL_N
     // page metadata for pool allocated objects.
     // The second step is **not** idempotent, so we need a compare exchange here
     // (instead of a pair of load&store) to avoid marking an object twice
+    if (gc_mark_is_serial()) {
+        o->header = tag;
+        verify_val(jl_valueof(o));
+        return 1;
+    }
     tag = jl_atomic_exchange_relaxed((_Atomic(uintptr_t)*)&o->header, tag);
     verify_val(jl_valueof(o));
     return !gc_marked(tag);
@@ -298,7 +313,10 @@ STATIC_INLINE void gc_setmark_pool_(jl_ptls_t ptls, jl_taggedvalue_t *o,
     if (mark_mode == GC_OLD_MARKED) {
         ptls->gc_tls.gc_cache.perm_scanned_bytes += page->osize;
         static_assert(sizeof(_Atomic(uint16_t)) == sizeof(page->nold), "");
-        jl_atomic_fetch_add_relaxed((_Atomic(uint16_t)*)&page->nold, 1);
+        if (gc_mark_is_serial())
+            page->nold++;
+        else
+            jl_atomic_fetch_add_relaxed((_Atomic(uint16_t)*)&page->nold, 1);
     }
     else {
         ptls->gc_tls.gc_cache.scanned_bytes += page->osize;
@@ -528,6 +546,7 @@ STATIC_INLINE jl_value_t *jl_gc_big_alloc_inner(jl_ptls_t ptls, size_t sz) JL_CA
 JL_DLLEXPORT jl_value_t *jl_gc_big_alloc(jl_ptls_t ptls, size_t sz, jl_value_t *type)
 {
     jl_value_t *val = jl_gc_big_alloc_inner(ptls, sz);
+    jl_set_typeof(val, type);
     maybe_record_alloc_to_profile(val, sz, (jl_datatype_t*)type);
     return val;
 }
@@ -735,11 +754,14 @@ void jl_gc_reset_alloc_count(void)
     reset_thread_gc_counts();
 }
 
-static size_t jl_gc_free_memory(jl_genericmemory_t *m, int isaligned) JL_NOTSAFEPOINT
+static size_t jl_gc_free_memory(jl_genericmemory_t *m, int flags) JL_NOTSAFEPOINT
 {
     assert(jl_is_genericmemory(m));
     assert(jl_genericmemory_how(m) == JL_GENERICMEMORY_GCMANAGED);
     char *d = (char*)m->ptr;
+    int isaligned = flags & GC_MALLOCD_ALIGNED;
+    if (flags & GC_MALLOCD_OFFSET)
+        d = (char*)((uintptr_t)d & ~(uintptr_t)(jl_getpagesize() - 1));
     size_t freed_bytes = memory_block_usable_size(d, isaligned);
     assert(freed_bytes != 0);
     if (isaligned)
@@ -758,13 +780,13 @@ static void sweep_malloced_memory_ptls(jl_ptls_t ptls2, size_t *freed, size_t *n
     void **lst = ptls2->gc_tls_common.heap.mallocarrays.items;
     // filter without preserving order
     while (n < l) {
-        jl_genericmemory_t *m = (jl_genericmemory_t*)((uintptr_t)lst[n] & ~1);
+        jl_genericmemory_t *m = (jl_genericmemory_t*)((uintptr_t)lst[n] & ~(uintptr_t)GC_MALLOCD_FLAGS);
         if (gc_marked(jl_astaggedvalue(m)->bits.gc)) {
             n++;
         }
         else {
-            int isaligned = (uintptr_t)lst[n] & 1;
-            *freed += jl_gc_free_memory(m, isaligned);
+            int flags = (uintptr_t)lst[n] & GC_MALLOCD_FLAGS;
+            *freed += jl_gc_free_memory(m, flags);
             (*nfreed)++;
             l--;
             lst[n] = lst[l];
@@ -971,6 +993,7 @@ STATIC_INLINE jl_value_t *jl_gc_small_alloc_inner(jl_ptls_t ptls, int offset,
 JL_DLLEXPORT jl_value_t *jl_gc_small_alloc(jl_ptls_t ptls, int offset, int osize, jl_value_t* type)
 {
     jl_value_t *val = jl_gc_small_alloc_inner(ptls, offset, osize);
+    jl_set_typeof(val, type);
     maybe_record_alloc_to_profile(val, osize, (jl_datatype_t*)type);
     return val;
 }
@@ -1232,29 +1255,96 @@ static void gc_sweep_wait_for_all_per_thread(void) JL_NOTSAFEPOINT
 
 extern const unsigned pool_sizes[];
 
+// Free the stacks of unreachable tasks back to the thread's pools
+static void sweep_live_task_stacks(jl_ptls_t ptls2) JL_NOTSAFEPOINT
+{
+    small_arraylist_t *live_tasks = &ptls2->gc_tls_common.heap.live_tasks;
+    size_t n = 0;
+    size_t ndel = 0;
+    size_t l = live_tasks->len;
+    void **lst = live_tasks->items;
+    if (l == 0)
+        return;
+    while (1) {
+        jl_task_t *t = (jl_task_t*)lst[n];
+        assert(jl_is_task(t));
+        if (gc_marked(jl_astaggedvalue(t)->bits.gc)) {
+            if (t->ctx.stkbuf == NULL)
+                ndel++; // jl_release_task_stack called
+            else
+                n++;
+        }
+        else {
+            ndel++;
+            void *stkbuf = t->ctx.stkbuf;
+            size_t bufsz = t->ctx.bufsz;
+            if (stkbuf) {
+                t->ctx.stkbuf = NULL;
+                _jl_free_stack(ptls2, stkbuf, bufsz);
+            }
+#ifdef _COMPILER_TSAN_ENABLED_
+            if (t->ctx.tsan_state) {
+                __tsan_destroy_fiber(t->ctx.tsan_state);
+                t->ctx.tsan_state = NULL;
+            }
+#endif
+        }
+        if (n >= l - ndel)
+            break;
+        void *tmp = lst[n];
+        lst[n] = lst[n + ndel];
+        lst[n + ndel] = tmp;
+    }
+    live_tasks->len -= ndel;
+}
+
+// Move the stacks that sat unused in a thread's pools since the last trim
+// (below the pool's low-water mark) to the shared pools, keeping at least
+// MIN_STACK_MAPPINGS_PER_POOL. Stacks that the thread keeps reusing stay put.
+// Pools of threads that are not alive are emptied.
+static void share_idle_stacks(jl_ptls_t ptls2) JL_NOTSAFEPOINT
+{
+    jl_thread_heap_common_t *heap = &ptls2->gc_tls_common.heap;
+    int thread_dead = jl_atomic_load_relaxed(&ptls2->current_task) == NULL;
+    if (!thread_dead && !gc_trim_stack_pools)
+        return;
+    for (int p = 0; p < JL_N_STACK_POOLS; p++) {
+        small_arraylist_t *al = &heap->free_stacks[p];
+        size_t n;
+        if (thread_dead) {
+            n = al->len;
+        }
+        else {
+            n = heap->free_stacks_lowwater[p];
+            assert(n <= al->len);
+            if (al->len - n < MIN_STACK_MAPPINGS_PER_POOL)
+                n = al->len > MIN_STACK_MAPPINGS_PER_POOL ? al->len - MIN_STACK_MAPPINGS_PER_POOL : 0;
+        }
+        gc_share_free_stacks(al, p, n);
+        if (thread_dead)
+            small_arraylist_free(al);
+        heap->free_stacks_lowwater[p] = al->len;
+    }
+}
+
 // Sweep the per-thread heaps, one thread's at a time, in parallel with the
 // other collector threads: free the dead malloc'd buffers and big objects and
 // sweep the stack pools.
 static void sweep_per_thread_loop(void) JL_NOTSAFEPOINT
 {
-    // Stack sweeping algorithm:
-    //    // deallocate stacks if we have too many sitting around unused
-    //    for (stk in halfof(free_stacks))
-    //        free_stack(stk, pool_sz);
-    //    // then sweep the task stacks
-    //    for (t in live_tasks)
-    //        if (!gc-marked(t))
-    //            stkbuf = t->stkbuf
-    //            bufsz = t->bufsz
-    //            if (stkbuf)
-    //                push(free_stacks[sz], stkbuf)
     size_t freed_bytes = 0, nfreed = 0;
-    int sweep_big_serially = gc_sweep_big_serially();
     jl_atomic_fetch_add(&gc_n_threads_sweeping_per_thread, 1);
     while (1) {
-        int i = jl_atomic_fetch_add_relaxed(&gc_ptls_sweep_idx, -1);
+        // A collector thread may get here late, on a request from an earlier
+        // collection, and claim work from the current one. Claiming an index is
+        // then its only synchronization with the thread that set up this sweep,
+        // so this acquires what that thread released when it published the
+        // indices, and nothing that depends on the current collection may be
+        // read before an index has been claimed.
+        int i = jl_atomic_fetch_add_acquire(&gc_ptls_sweep_idx, -1);
         if (i < 0)
             break;
+        int sweep_big_serially = gc_sweep_big_serially();
         jl_ptls_t ptls2 = gc_all_tls_states[i];
         if (ptls2 == NULL)
             continue;
@@ -1264,93 +1354,39 @@ static void sweep_per_thread_loop(void) JL_NOTSAFEPOINT
         // stack sweeps have finished (see gc_sweep_big_serially).
         if (!sweep_big_serially)
             sweep_list_of_young_bigvals(ptls2->gc_tls.heap.young_generation_of_bigvals);
-        // free half of stacks that remain unused since last sweep (or all
-        // of them, if the thread is not alive yet or has exited)
-        int thread_dead = jl_atomic_load_relaxed(&ptls2->current_task) == NULL;
-        if (thread_dead || i == jl_atomic_load_relaxed(&gc_stack_free_idx)) {
-            for (int p = 0; p < JL_N_STACK_POOLS; p++) {
-                small_arraylist_t *al = &ptls2->gc_tls_common.heap.free_stacks[p];
-                size_t n_to_free;
-                if (thread_dead) {
-                    n_to_free = al->len; // not alive yet or dead, so it does not need these anymore
-                }
-                else if (al->len > MIN_STACK_MAPPINGS_PER_POOL) {
-                    n_to_free = al->len / 2;
-                    if (n_to_free > (al->len - MIN_STACK_MAPPINGS_PER_POOL))
-                        n_to_free = al->len - MIN_STACK_MAPPINGS_PER_POOL;
-                }
-                else {
-                    n_to_free = 0;
-                }
-                for (int n = 0; n < n_to_free; n++) {
-                    void *stk = small_arraylist_pop(al);
-                    free_stack(stk, pool_sizes[p]);
-                }
-                if (thread_dead) {
-                    small_arraylist_free(al);
-                }
-            }
-        }
-
-        small_arraylist_t *live_tasks = &ptls2->gc_tls_common.heap.live_tasks;
-        size_t n = 0;
-        size_t ndel = 0;
-        size_t l = live_tasks->len;
-        void **lst = live_tasks->items;
-        if (l == 0)
-            continue;
-        while (1) {
-            jl_task_t *t = (jl_task_t*)lst[n];
-            assert(jl_is_task(t));
-            if (gc_marked(jl_astaggedvalue(t)->bits.gc)) {
-                if (t->ctx.stkbuf == NULL)
-                    ndel++; // jl_release_task_stack called
-                else
-                    n++;
-            }
-            else {
-                ndel++;
-                void *stkbuf = t->ctx.stkbuf;
-                size_t bufsz = t->ctx.bufsz;
-                if (stkbuf) {
-                    t->ctx.stkbuf = NULL;
-                    _jl_free_stack(ptls2, stkbuf, bufsz);
-                }
-#ifdef _COMPILER_TSAN_ENABLED_
-                if (t->ctx.tsan_state) {
-                    __tsan_destroy_fiber(t->ctx.tsan_state);
-                    t->ctx.tsan_state = NULL;
-                }
-#endif
-            }
-            if (n >= l - ndel)
-                break;
-            void *tmp = lst[n];
-            lst[n] = lst[n + ndel];
-            lst[n + ndel] = tmp;
-        }
-        live_tasks->len -= ndel;
+        // sweep first, so a dead thread's pools are emptied after the stacks
+        // of its unreachable tasks are added to them
+        sweep_live_task_stacks(ptls2);
+        share_idle_stacks(ptls2);
     }
     gc_account_freed_malloced_memory(freed_bytes, nfreed);
     jl_atomic_fetch_add(&gc_n_threads_sweeping_per_thread, -1);
 }
 
-JL_DLLEXPORT void jl_gc_sweep_stack_pools_and_mtarraylist_buffers(jl_ptls_t ptls) JL_NOTSAFEPOINT
+// Idle pooled stacks are trimmed at most once per STACK_POOL_TRIM_INTERVAL_NS,
+// independent of GC frequency, or when `force` (explicit full collection).
+static void gc_sweep_stack_pools(jl_ptls_t ptls, int force) JL_NOTSAFEPOINT
 {
     // initialize ptls index for the parallel per-thread sweep
     assert(gc_n_threads != 0);
-    int stack_free_idx = jl_atomic_load_relaxed(&gc_stack_free_idx);
-    if (stack_free_idx + 1 == gc_n_threads)
-        jl_atomic_store_relaxed(&gc_stack_free_idx, 0);
-    else
-        jl_atomic_store_relaxed(&gc_stack_free_idx, stack_free_idx + 1);
+    uint64_t now = jl_hrtime();
+    gc_trim_stack_pools = force || now - gc_last_stack_trim_time >= STACK_POOL_TRIM_INTERVAL_NS;
+    if (gc_trim_stack_pools)
+        gc_last_stack_trim_time = now;
     jl_atomic_store_release(&gc_ptls_sweep_idx, gc_n_threads - 1); // idx == gc_n_threads = release stacks to the OS so it's serial
     uv_mutex_lock(&live_tasks_lock);
     gc_sweep_wake_all_per_thread(ptls);
     sweep_per_thread_loop();
     gc_sweep_wait_for_all_per_thread();
+    if (gc_trim_stack_pools)
+        gc_trim_shared_free_stacks();
     sweep_mtarraylist_buffers();
     uv_mutex_unlock(&live_tasks_lock);
+}
+
+JL_DLLEXPORT void jl_gc_sweep_stack_pools_and_mtarraylist_buffers(jl_ptls_t ptls) JL_NOTSAFEPOINT
+{
+    gc_sweep_stack_pools(ptls, 0);
 }
 
 void jl_gc_notify_task_resume(jl_task_t *task) JL_NOTSAFEPOINT
@@ -1722,9 +1758,9 @@ JL_DLLEXPORT void jl_gc_queue_root(const jl_value_t *ptr)
         ptls->gc_tls.heap.remset_nptr++; // conservative
         // Image objects are analogous to a third "permanent" GC
         // generation, so here we maintain the remset for them.
-        if (__unlikely((header & GC_IN_IMAGE) && !(header & GC_IN_IMAGE_REMSET))) {
-            header = jl_atomic_fetch_or_relaxed((_Atomic(uintptr_t) *)&o->header, GC_IN_IMAGE_REMSET);
-            if (!(header & GC_IN_IMAGE_REMSET)) {
+        if (__unlikely(header & GC_PERM_NOT_REMSET)) {
+            header = jl_atomic_fetch_and_relaxed((_Atomic(uintptr_t) *)&o->header, ~(uintptr_t)GC_PERM_NOT_REMSET);
+            if (header & GC_PERM_NOT_REMSET) {
                 int last_errno = errno; // waiting on a lock can affect errno
 #ifdef _OS_WINDOWS_
                 DWORD last_error = GetLastError();
@@ -1745,50 +1781,17 @@ JL_DLLEXPORT void jl_gc_queue_root(const jl_value_t *ptr)
 
 JL_DLLEXPORT void jl_gc_wb_cold(const void *parent, void *slot JL_UNUSED, const void *ptr) JL_NOTSAFEPOINT
 {
-    if (ptr == NULL)
-        return;
-    // Image objects are never freed, and marking does not trace through them, so no
-    // edge to one needs to be remembered, not even from an image object.
-    if (jl_astaggedvalue(ptr)->bits.in_image != 0)
-        return;
-    if (jl_astaggedvalue(parent)->bits.in_image != 1 /* GC_IN_IMAGE_NOT_REMSET */ && // parent is not an unmarked image object
-        (jl_astaggedvalue(ptr)->bits.gc & 1 /* GC_MARKED */) != 0) // ptr is old
-        return;
-    jl_gc_queue_root((jl_value_t*)parent);
+    if (jl_gc_wb_must_remember(parent, ptr))
+        jl_gc_queue_root((jl_value_t*)parent);
 }
 
 void jl_gc_multi_wb_cold(const jl_value_t *parent, void *dest JL_UNUSED, const void *ptr, jl_datatype_t *dt) JL_NOTSAFEPOINT
 {
-    const jl_datatype_layout_t *ly = dt->layout;
-    uint32_t npointers = ly->npointers;
-    //if (npointers == 0) // this was checked by the caller
-    //    return;
-    jl_value_t *ptrf = ((jl_value_t**)ptr)[ly->first_ptr];
-    if (ptrf && (jl_astaggedvalue(ptrf)->bits.gc & 1) == 0) {
-        // this pointer is young
-        jl_gc_wb_object(parent);
-        return;
-    }
-    assert(ly->flags.fielddesc_type != JL_FIELDDESC_FOREIGN);
-    const uint8_t *ptrs8 = (const uint8_t *)jl_dt_layout_ptrs(ly);
-    const uint16_t *ptrs16 = (const uint16_t *)jl_dt_layout_ptrs(ly);
-    const uint32_t *ptrs32 = (const uint32_t*)jl_dt_layout_ptrs(ly);
-    for (size_t i = 1; i < npointers; i++) {
-        uint32_t fld;
-        if (ly->flags.fielddesc_type == JL_FIELDDESC_8) {
-            fld = ptrs8[i];
-        }
-        else if (ly->flags.fielddesc_type == JL_FIELDDESC_16) {
-            fld = ptrs16[i];
-        }
-        else {
-            assert(ly->flags.fielddesc_type == JL_FIELDDESC_32);
-            fld = ptrs32[i];
-        }
-        jl_value_t *ptrf = ((jl_value_t**)ptr)[fld];
-        if (ptrf && (jl_astaggedvalue(ptrf)->bits.gc & 1) == 0) {
-            // this pointer is young
-            jl_gc_wb_object(parent);
+    // the caller checked that parent is old and not in the remset, and that npointers != 0
+    size_t npointers = dt->layout->npointers;
+    for (size_t i = 0; i < npointers; i++) {
+        if (jl_gc_wb_must_remember(parent, ((jl_value_t**)ptr)[jl_ptr_offset(dt, i)])) {
+            jl_gc_queue_root(parent);
             return;
         }
     }
@@ -1889,7 +1892,10 @@ STATIC_INLINE void gc_ptr_queue_push(jl_gc_markqueue_t *mq, jl_value_t *obj) JL_
 STATIC_INLINE jl_value_t *gc_ptr_queue_pop(jl_gc_markqueue_t *mq) JL_NOTSAFEPOINT
 {
     jl_value_t *v = NULL;
-    ws_queue_pop(&mq->ptr_queue, &v, sizeof(jl_value_t*));
+    if (gc_mark_is_serial())
+        ws_queue_pop_nosteal(&mq->ptr_queue, &v, sizeof(jl_value_t*));
+    else
+        ws_queue_pop(&mq->ptr_queue, &v, sizeof(jl_value_t*));
     return v;
 }
 
@@ -1949,22 +1955,23 @@ STATIC_INLINE jl_gc_chunk_t gc_chunkqueue_steal_from(jl_gc_markqueue_t *mq2) JL_
     return c;
 }
 
-// Sysimage objects are never swept, and `gc_queue_remset` restores the old bit of those the
+// Image objects are never swept, and `gc_queue_remset` restores the old bit of those the
 // write barrier queued, so all of them are old and marked while marking. Recognizing them by
-// address avoids loading their headers, which often misses the cache: in inference and Pkg
-// operations, many references the mark loop follows point into the sysimage.
-STATIC_INLINE int gc_in_sysimg(const void *obj) JL_NOTSAFEPOINT
+// address avoids loading their headers, which often misses the cache: many references the
+// mark loop follows point into an image.
+STATIC_INLINE int gc_in_image(const void *obj) JL_NOTSAFEPOINT
 {
-    int in_sysimg = (uintptr_t)obj - jl_sysimage_start - 1 < jl_sysimage_size;
-    assert(!in_sysimg || (jl_astaggedvalue(obj)->bits.in_image && jl_astaggedvalue(obj)->bits.gc == GC_OLD_MARKED));
-    return in_sysimg;
+    int in_image = ((uintptr_t)obj - jl_sysimage_start - 1 < jl_sysimage_size) |
+                   ((uintptr_t)obj - jl_pkgimage_range_start < jl_pkgimage_range_size);
+    assert(!in_image || (jl_astaggedvalue(obj)->bits.perm && jl_astaggedvalue(obj)->bits.gc == GC_OLD_MARKED));
+    return in_image;
 }
 
 // Enqueue an unmarked obj. last bit of `nptr` is set if `_obj` is young
 STATIC_INLINE void gc_try_claim_and_push(jl_gc_markqueue_t *mq, void *_obj,
                            uintptr_t *nptr) JL_NOTSAFEPOINT
 {
-    if (_obj == NULL || gc_in_sysimg(_obj))
+    if (_obj == NULL || gc_in_image(_obj))
         return;
     jl_value_t *obj = (jl_value_t *)jl_assume(_obj);
     jl_taggedvalue_t *o = jl_astaggedvalue(obj);
@@ -1995,7 +2002,7 @@ STATIC_INLINE jl_value_t *gc_mark_obj8(jl_ptls_t ptls, char *obj8_parent, uint8_
             else {
                 // Unroll marking of last item to avoid pushing
                 // and popping it right away
-                if (gc_in_sysimg(new_obj)) {
+                if (gc_in_image(new_obj)) {
                     new_obj = NULL;
                 }
                 else {
@@ -2032,7 +2039,7 @@ STATIC_INLINE jl_value_t *gc_mark_obj16(jl_ptls_t ptls, char *obj16_parent, uint
             else {
                 // Unroll marking of last item to avoid pushing
                 // and popping it right away
-                if (gc_in_sysimg(new_obj)) {
+                if (gc_in_image(new_obj)) {
                     new_obj = NULL;
                 }
                 else {
@@ -2069,7 +2076,7 @@ STATIC_INLINE jl_value_t *gc_mark_obj32(jl_ptls_t ptls, char *obj32_parent, uint
             else {
                 // Unroll marking of last item to avoid pushing
                 // and popping it right away
-                if (gc_in_sysimg(new_obj)) {
+                if (gc_in_image(new_obj)) {
                     new_obj = NULL;
                 }
                 else {
@@ -2104,7 +2111,7 @@ STATIC_INLINE void gc_mark_objarray(jl_ptls_t ptls, jl_value_t *obj_parent, jl_v
             if (new_obj != NULL) {
                 verify_parent2("obj array", obj_parent, obj_begin, "elem(%d)",
                                gc_slot_to_arrayidx(obj_parent, obj_begin));
-                if (!gc_in_sysimg(new_obj)) {
+                if (!gc_in_image(new_obj)) {
                     jl_taggedvalue_t *o = jl_astaggedvalue(new_obj);
                     if (!gc_old(o->header))
                         nptr |= 1;
@@ -2176,7 +2183,7 @@ STATIC_INLINE void gc_mark_memory8(jl_ptls_t ptls, jl_value_t *ary8_parent, jl_v
                 if (new_obj != NULL) {
                     verify_parent2("array", ary8_parent, &new_obj, "elem(%d)",
                                 gc_slot_to_arrayidx(ary8_parent, ary8_begin));
-                    if (!gc_in_sysimg(new_obj)) {
+                    if (!gc_in_image(new_obj)) {
                         jl_taggedvalue_t *o = jl_astaggedvalue(new_obj);
                         if (!gc_old(o->header))
                             nptr |= 1;
@@ -2255,7 +2262,7 @@ STATIC_INLINE void gc_mark_memory16(jl_ptls_t ptls, jl_value_t *ary16_parent, jl
                 if (new_obj != NULL) {
                     verify_parent2("array", ary16_parent, &new_obj, "elem(%d)",
                                 gc_slot_to_arrayidx(ary16_parent, ary16_begin));
-                    if (!gc_in_sysimg(new_obj)) {
+                    if (!gc_in_image(new_obj)) {
                         jl_taggedvalue_t *o = jl_astaggedvalue(new_obj);
                         if (!gc_old(o->header))
                             nptr |= 1;
@@ -2562,7 +2569,8 @@ FORCE_INLINE void gc_mark_outrefs(jl_ptls_t ptls, jl_gc_markqueue_t *mq, void *_
         uint8_t bits = (gc_old(o->header) && !mark_reset_age) ? GC_OLD_MARKED : GC_MARKED;
         int update_meta = __likely(!remset_object && !(GC_VERIFY_ENABLED && gc_verifying));
         int foreign_alloc = 0;
-        if (update_meta && o->bits.in_image) {
+        // a permanent object (from an image or `jl_gc_permobj`) has no page metadata to update
+        if (update_meta && o->bits.perm) {
             foreign_alloc = 1;
             update_meta = 0;
         }
@@ -3550,7 +3558,7 @@ static int _jl_gc_collect(jl_ptls_t ptls, jl_gc_collection_t collection) JL_NOTS
         // foreign sweepfuncs run before any malloc'd buffer is freed
         gc_sweep_foreign_objs();
         uint64_t stack_pool_time = jl_hrtime();
-        jl_gc_sweep_stack_pools_and_mtarraylist_buffers(ptls);
+        gc_sweep_stack_pools(ptls, collection == JL_GC_FULL);
         stack_pool_time = jl_hrtime() - stack_pool_time;
         gc_num.total_stack_pool_sweep_time += stack_pool_time;
         gc_num.stack_pool_sweep_time = stack_pool_time;
@@ -4160,6 +4168,7 @@ void jl_gc_init(void)
     arraylist_new(&to_finalize, 0);
     uv_mutex_init(&gc_big_sweep_lock);
     arraylist_new(&remset_weak_refs, 0);
+    jl_init_shared_free_stacks();
     jl_atomic_store_relaxed(&gc_heap_stats.heap_target, default_collect_interval);
     if (jl_options.hard_heap_limit != 0) {
         jl_atomic_store_relaxed(&gc_heap_stats.heap_target, jl_options.hard_heap_limit);
@@ -4306,7 +4315,8 @@ JL_DLLEXPORT void *jl_gc_counted_realloc_with_old_size(void *p, size_t old, size
 
 // allocating blocks for Arrays and Strings
 
-JL_DLLEXPORT void *jl_gc_managed_malloc(size_t sz)
+// with `flags`, a large block may start past its allocation, see `jl_gc_malloc_genericmemory_data`
+static void *gc_managed_malloc(size_t sz, int *flags) JL_CANSAFEPOINT
 {
     jl_ptls_t ptls = jl_current_task->ptls;
     maybe_collect(ptls);
@@ -4318,15 +4328,27 @@ JL_DLLEXPORT void *jl_gc_managed_malloc(size_t sz)
 #ifdef _OS_WINDOWS_
     DWORD last_error = GetLastError();
 #endif
+    size_t offs = 0;
     #ifdef MADV_HUGEPAGE
         void *b = NULL;
         if (allocsz >= 1u<<18u) {
-            b = malloc_page_align(allocsz);
-            if (jl_hugepage_size > 0) {
+            if (flags != NULL) {
+                // stagger the start so that equal-size buffers do not share their low address bits
+                // an odd number of cache lines visits every offset in the page
+                // the thread id keeps threads that allocate in step apart
+                size_t n = ptls->gc_tls_common.heap.large_malloc_count++ + (size_t)ptls->tid;
+                offs = (n * 17 * JL_CACHE_BYTE_ALIGNMENT) & (jl_getpagesize() - 1);
+                if (allocsz + offs < allocsz)
+                    jl_throw(jl_memory_exception);
+            }
+            b = malloc_page_align(allocsz + offs);
+            if (b != NULL && jl_hugepage_size > 0) {
+                // decided on the size without the offset, so that it does not depend on the offset
                 size_t leftover = jl_hugepage_size - (allocsz % jl_hugepage_size);
                 if ((leftover <= allocsz / 4) || (leftover == jl_hugepage_size))  // limit fragmentation
-                    madvise(b, allocsz, MADV_HUGEPAGE);
+                    madvise(b, allocsz + offs, MADV_HUGEPAGE);
             }
+            allocsz += offs;
         }
         else {
             b = malloc_cache_align(allocsz);
@@ -4350,7 +4372,19 @@ JL_DLLEXPORT void *jl_gc_managed_malloc(size_t sz)
     errno = last_errno;
     // jl_gc_managed_malloc is currently always used for allocating array buffers.
     maybe_record_alloc_to_profile((jl_value_t*)b, sz, (jl_datatype_t*)jl_buff_tag);
-    return b;
+    if (flags != NULL)
+        *flags = GC_MALLOCD_ALIGNED | (offs ? GC_MALLOCD_OFFSET : 0);
+    return (char*)b + offs;
+}
+
+JL_DLLEXPORT void *jl_gc_managed_malloc(size_t sz)
+{
+    return gc_managed_malloc(sz, NULL);
+}
+
+void *jl_gc_malloc_genericmemory_data(size_t sz, int *flags)
+{
+    return gc_managed_malloc(sz, flags);
 }
 
 // Perm gen allocator
@@ -4449,10 +4483,14 @@ jl_value_t *jl_gc_permobj(jl_ptls_t _ptls, size_t sz, void *ty, unsigned align) 
         align = ((sz == 0) ? sizeof(void*) : (allocsz <= sizeof(void*) * 2 ?
                                                  sizeof(void*) * 2 : 16));
     }
-    jl_taggedvalue_t *o = (jl_taggedvalue_t*)jl_gc_perm_alloc(allocsz, 0, align,
-                                                              sizeof(void*) % align);
-    jl_value_t* v = jl_valueof(o);
-    jl_set_typeof(v, (void*)(((uintptr_t)(ty) | GC_OLD_MARKED)));
+    // like an image object, a mutable one keeps its `objectid` in the word before its header
+    jl_datatype_t *dt = (jl_datatype_t*)ty;
+    size_t idsz = dt && jl_is_datatype(dt) && dt->name && dt->name->mutabl ? sizeof(void*) : 0;
+    char *p = (char*)jl_gc_perm_alloc(allocsz + idsz, 0, align, (idsz + sizeof(void*)) % align);
+    jl_value_t *v = jl_valueof(p + idsz);
+    if (idsz)
+        ((uintptr_t*)v)[-2] = inthash((uintptr_t)v);
+    jl_set_typeof(v, (void*)(((uintptr_t)(ty) | GC_PERM_BITS)));
     return v;
 }
 

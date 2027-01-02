@@ -1,5 +1,6 @@
 using Test
 using Profile: Allocs
+using Base.StackTraces: StackFrame
 
 Allocs.clear()
 let iobuf = IOBuffer()
@@ -8,6 +9,21 @@ let iobuf = IOBuffer()
     end
     # kwargs that allocation profiles don't support must error rather than be silently ignored
     @test_throws MethodError Allocs.print(iobuf; groupby = :task)
+end
+
+@testset "printing synthetic allocation results" begin
+    sf(func, file, line) = StackFrame(func, Symbol(file), line, nothing, false, false, UInt64(0))
+    st = [sf(:f1, "/a/file1.jl", 1), sf(:f2, "/a/file2.jl", 2), sf(:f1, "/a/file1.jl", 1), sf(:f3, "/a/file3.jl", 3)]
+    a = Allocs.Alloc(Vector{Int}, st, 16, C_NULL, UInt64(0))
+    @test repr(a) == "Profile.Allocs.Alloc(Vector{$Int}, $StackFrame[f1 at file1.jl:1, ...], 16)"
+    results = Allocs.AllocResults([a, Allocs.Alloc(String, st[3:4], 8, C_NULL, UInt64(0))])
+    io = IOBuffer()
+    Allocs.print(IOContext(io, :displaysize => (50, 120)), results; format = :tree, recur = :flat)
+    @test split(String(take!(io)), '\n')[3:5] == [
+        "  ╎24 /a/file3.jl:3  f3",
+        "24╎ 24 /a/file1.jl:1  f1",
+        "  ╎  16 /a/file2.jl:2  f2"]
+    @test_throws "output format :bogus not recognized" Allocs.print(io, results; format = :bogus)
 end
 
 # Issue #57103: This test does not work with MMTk because of fastpath
@@ -41,6 +57,45 @@ end
         str = String(take!(iobuf))
         @test !isempty(str)
     end
+end
+
+@testset "sampling by size" begin
+    @test_throws ArgumentError Allocs.start()
+    @test_throws ArgumentError Allocs.start(; sample_rate=1, bytes_per_sample=1)
+    @test_throws ArgumentError Allocs.start(; bytes_per_sample=0)
+    @test_throws ArgumentError Allocs.start(; bytes_per_sample=Inf)
+
+    interval = 100_000
+    few, many = 20, 200_000
+    kept = Vector{Any}(undef, many)
+    allocate(n, bytes) = for i in 1:n; kept[i] = Memory{UInt8}(undef, bytes); end
+    allocate(1, 1000)
+    # a `Memory` holds small data itself; large data is a `BufferType` allocation of its own
+    of_size(allocs, bytes) = filter(a -> a.type in (Memory{UInt8}, Allocs.BufferType) && bytes <= a.size < bytes + 100, allocs)
+    Allocs.clear()
+    Allocs.@profile bytes_per_sample=interval begin
+        allocate(few, 2 * interval)
+        allocate(many, 1000)
+    end
+    allocs = Allocs.fetch().allocs
+    Allocs.clear()
+
+    # each large allocation is recorded and stands for itself
+    large = of_size(allocs, 2 * interval)
+    @test length(large) == few
+    @test all(a -> a.count == 1, large)
+
+    # each small one stands for `interval` bytes, and their sum estimates the total:
+    # `many * 1000 / interval` samples are expected, with a Poisson spread
+    small = of_size(allocs, 1000)
+    @test all(a -> a.count * a.size ≈ interval, small)
+    expected = many * first(small).size
+    @test sum(a -> a.count * a.size, small) ≈ expected atol = 6 * sqrt(expected * interval)
+
+    Allocs.@profile sample_rate=0.25 allocate(1000, 1000)
+    allocs = Allocs.fetch().allocs
+    Allocs.clear()
+    @test all(a -> a.count ≈ 4, allocs)
 end
 
 @testset "alloc profiler works when there are multiple tasks on multiple threads" begin

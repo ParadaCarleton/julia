@@ -229,6 +229,24 @@ end == Val{6}
     Val(gpu_factorial3(3))
 end == Val{6}
 
+# `@consistent_overlay` also covers the overlays it calls when they lead back into a cycle
+# with its callers, as with GPU exception runtimes that use checked conversions
+# (Int32(::Int) -> checked_trunc_sint -> throw_inexacterror) and device intrinsics
+cycle_intrinsic(x) = error("not available on the host")
+@overlay OVERLAY_MT cycle_intrinsic(x::Int) = cycle_convert(x)
+@noinline cycle_throw(x) = throw(ArgumentError("negative"))
+@consistent_overlay OVERLAY_MT @noinline cycle_throw(x) =
+    (cycle_intrinsic(1); throw(ArgumentError("negative")))
+cycle_convert(x::Int) = x < 0 ? cycle_throw(x) : x
+cycle_convert_direct(x::Int) = x < 0 ? cycle_throw(x) : cycle_intrinsic(x)
+# (`collect` keeps constant propagation from folding this, only concrete evaluation can)
+Base.@assume_effects :foldable cycle_foldable(x::Int) = length(collect(1:cycle_convert(x)))
+@test Base.infer_effects(x -> cycle_convert(x), (Int,); interp=MTOverlayInterp()) |> Compiler.is_consistent_overlay
+@test Base.infer_effects(x -> cycle_convert_direct(x), (Int,); interp=MTOverlayInterp()) |> !Compiler.is_consistent_overlay
+@test Base.infer_return_type(; interp=MTOverlayInterp()) do
+    Val(cycle_foldable(42))
+end == Val{42}
+
 # GPUCompiler needs accurate inference through kwfunc with the overlay of `Core.throw_inexacterror`
 # https://github.com/JuliaLang/julia/issues/48097
 @newinterp Issue48097Interp
@@ -625,6 +643,55 @@ let interp = InvokeInterp()
     end
     @test isa(result, String)
     @test contains(result, "[1] error(::Char, ::Char, ::Char, ::Char)")
+end
+
+# A root inferred with constant arguments is published under an owner of its own, apart
+# from the generic CodeInstance of its MethodInstance and from recursive calls to it.
+@newinterp SeededRootInterp
+const seeded_root_codegen = IdDict{CodeInstance,CodeInfo}()
+Compiler.codegen_cache(::SeededRootInterp) = seeded_root_codegen
+struct SeededRootOwner
+    argtypes::Tuple
+end
+seeded_root_base() = :base
+seeded_root(n::Int) = n == 0 ? seeded_root_base() : (seeded_root(n - 1); n)
+function seeded_root_ci(interp, mi, n, source_mode=Compiler.SOURCE_MODE_NOT_REQUIRED)
+    argtypes = Any[Core.Const(seeded_root), Core.Const(n)]
+    𝕃 = Compiler.typeinf_lattice(interp)
+    defaults = Compiler.matching_cache_argtypes(𝕃, mi)
+    overridden = BitVector(map(i -> !Compiler.is_lattice_equal(𝕃, argtypes[i], defaults[i]),
+                               eachindex(argtypes)))
+    result = Compiler.InferenceResult(mi, argtypes, overridden)
+    owner = SeededRootOwner(Tuple(argtypes))
+    return Compiler.typeinf_ext(interp, result, owner, source_mode), owner
+end
+let interp = SeededRootInterp()
+    mi = Base.method_instance(seeded_root, (Int,))
+    # seeded before the generic MethodInstance is inferred: the recursive call infers
+    # it generically instead of joining the seeded root
+    ci, owner = seeded_root_ci(interp, mi, 1)
+    @test ci isa CodeInstance
+    @test ci.owner === owner
+    @test ci.rettype_const === 1
+    @test ci.max_world == typemax(UInt)
+    generic = get(Compiler.code_cache(interp), mi, nothing)
+    @test generic isa CodeInstance && generic !== ci
+    @test generic.rettype === Union{Int,Symbol}
+    @test seeded_root_ci(interp, mi, 1)[1] === ci
+
+    # seeded with the generic CodeInstance cached, and requiring source
+    ci2, owner2 = seeded_root_ci(interp, mi, 2, Compiler.SOURCE_MODE_GET_SOURCE)
+    @test ci2 !== ci && ci2 !== generic
+    @test ci2.owner === owner2
+    @test ci2.rettype_const === 2
+    @test Compiler.ci_has_source(interp, ci2)
+    @test seeded_root_ci(interp, mi, 2, Compiler.SOURCE_MODE_GET_SOURCE)[1] === ci2
+    @test get(Compiler.code_cache(interp), mi, nothing) === generic
+
+    # invalidated by a callee only the recursion reaches
+    @eval seeded_root_base() = :redefined
+    @test ci.max_world != typemax(UInt)
+    @test ci2.max_world != typemax(UInt)
 end
 
 # Global publication and per-interpreter source/ABI capability are selected separately,

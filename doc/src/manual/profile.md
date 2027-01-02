@@ -553,6 +553,14 @@ argument can be passed to speed it up by making it skip some allocations.
 Passing `sample_rate=1.0` will make it record everything (which is slow);
 `sample_rate=0.1` will record only 10% of the allocations (faster), etc.
 
+To find where most *bytes* are allocated, pass `bytes_per_sample` instead. It records an
+allocation of `size` bytes with probability `min(1, size / bytes_per_sample)`, so that no
+large allocation is missed and none is counted many times over:
+
+```julia
+Profile.Allocs.@profile bytes_per_sample=2^20 my_function()
+```
+
 !!! compat "Julia 1.11"
 
     Older versions of Julia could not capture types in all cases. In older versions of
@@ -616,10 +624,10 @@ See PProf package for more options.
 
 As stated above, aim for around 1-10 thousand samples in your profile.
 
-Note that we are uniformly sampling in the space of _all allocations_, and are not weighting
-our samples by the size of the allocation. So a given allocation profile may not give a
-representative profile of where most bytes are allocated in your program, unless you had set
-`sample_rate=1`.
+Note that `sample_rate` samples uniformly in the space of _all allocations_, without weighting
+by the size of the allocation. So a given allocation profile may not give a representative
+profile of where most bytes are allocated in your program, unless you set `sample_rate=1` or
+use `bytes_per_sample`.
 
 Allocations can come from users directly constructing objects, but can also come from inside
 the runtime or be inserted into compiled code to handle type instability. Looking at the

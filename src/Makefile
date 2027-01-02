@@ -121,6 +121,10 @@ ifeq ($(OS),WINNT)
 SRCS += win32_ucontext
 endif
 
+ifeq ($(OS),Darwin)
+SRCS += macho-image
+endif
+
 ifeq ($(WITH_DTRACE),1)
 DTRACE_HEADERS := uprobes.h.gen
 ifneq ($(OS),Darwin)
@@ -193,10 +197,6 @@ endif # OS
 CG_LLVMLINK += -lz -lzstd
 endif # USE_LLVM_SHLIB
 endif # USE_SYSTEM_LLVM
-
-ifeq ($(USE_LLVM_SHLIB),1)
-FLAGS_COMMON += -DLLVM_SHLIB
-endif # USE_LLVM_SHLIB == 1
 endif # JULIACODEGEN == LLVM
 
 # Use subst to work around llvm-configure bug in Yggdrasil build: https://github.com/llvm/llvm-project/pull/139945
@@ -228,10 +228,8 @@ RT_LIBS := $(call whole_archive,$(LIBUV)) $(call whole_archive,$(LIBUTF8PROC)) $
 CG_LIBS := $(LIBUNWIND) $(CG_LLVMLINK) $(OSLIBS) $(LIBTRACYCLIENT) $(LIBITTAPI) $(LIBLMDB)
 endif
 
-ifeq ($(OS),Darwin)
-# needed for codegen's dSYM lookup.
-CG_LIBS += -framework CoreFoundation
-endif
+RT_LIBS += $(FRAMEHOPUNWIND)
+CG_LIBS += $(FRAMEHOPUNWIND)
 
 ifeq ($(USEGCC),1)
 ifeq ($(USE_RT_STATIC_LIBGCC),1)
@@ -808,6 +806,9 @@ else ifeq ($(OS),OpenBSD)
 ANALYSIS_DEPS += llvmunwind
 else ifneq ($(OS),WINNT)
 ANALYSIS_DEPS += unwind
+endif
+ifeq ($(USE_FRAMEHOP),1)
+ANALYSIS_DEPS += framehopunwind
 endif
 .PHONY: install-analysis-deps
 install-analysis-deps:

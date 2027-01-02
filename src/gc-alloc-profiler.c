@@ -16,6 +16,7 @@ typedef struct jl_raw_alloc_t {
     size_t size;
     void *task;
     uint64_t timestamp;
+    double count; // allocations this sample stands for: 1 / the probability of its draw
 } jl_raw_alloc_t;
 
 // Simple typed growable array for alloc records.
@@ -126,10 +127,12 @@ typedef struct {
 
 // Global profile state.
 typedef struct {
-    // `cong(UINT64_MAX, ...)` draw at or below which an allocation is sampled. Read
-    // by recorders that have not yet joined the recorder count, so it has to be
-    // atomic even though it is only written while the profiler is stopped.
+    // `cong(UINT64_MAX, ...)` draw below which an allocation is sampled; per byte of
+    // the allocation if `sample_by_size`. Read by recorders that have not yet joined
+    // the recorder count, so both have to be atomic even though they are only written
+    // while the profiler is stopped.
     _Atomic(uint64_t) sample_threshold;
+    _Atomic(int) sample_by_size;
     jl_per_thread_alloc_profile_t *per_thread_profiles;
     size_t num_profiles;
 } jl_alloc_profile_t;
@@ -233,7 +236,16 @@ static jl_raw_backtrace_t get_raw_backtrace(jl_bt_arena_t *arena) JL_NOTSAFEPOIN
 
 // == exported interface ==
 
-JL_DLLEXPORT void jl_start_alloc_profile(double sample_rate)
+// `cong` draws from [0, UINT64_MAX), so a threshold of UINT64_MAX samples every
+// allocation and a threshold of 0 samples none.
+static uint64_t sample_threshold(double probability) JL_NOTSAFEPOINT
+{
+    return probability >= 1.0 ? UINT64_MAX :
+           probability <= 0.0 ? 0 :
+           (uint64_t)(probability * (double)UINT64_MAX);
+}
+
+static void start_alloc_profile(uint64_t threshold, int by_size)
 {
     // in-flight recorders read the per-thread arrays we may be about to reallocate
     jl_stop_alloc_profile();
@@ -250,13 +262,19 @@ JL_DLLEXPORT void jl_start_alloc_profile(double sample_rate)
         g_alloc_profile.num_profiles = nthreads;
     }
 
-    // `cong` draws from the open interval [0, UINT64_MAX), so a threshold of
-    // UINT64_MAX samples every allocation
-    uint64_t threshold = sample_rate >= 1.0 ? UINT64_MAX :
-                         sample_rate <= 0.0 ? 0 :
-                         (uint64_t)(sample_rate * (double)UINT64_MAX);
     jl_atomic_store_relaxed(&g_alloc_profile.sample_threshold, threshold);
+    jl_atomic_store_relaxed(&g_alloc_profile.sample_by_size, by_size);
     jl_atomic_store_release(&g_alloc_profile_enabled, 1);
+}
+
+JL_DLLEXPORT void jl_start_alloc_profile(double sample_rate)
+{
+    start_alloc_profile(sample_threshold(sample_rate), 0);
+}
+
+JL_DLLEXPORT void jl_start_alloc_profile_by_size(double bytes_per_sample)
+{
+    start_alloc_profile(sample_threshold(1.0 / bytes_per_sample), 1);
 }
 
 JL_DLLEXPORT jl_profile_allocs_raw_results_t jl_fetch_alloc_profile(void)
@@ -337,11 +355,14 @@ void _maybe_record_alloc_to_profile(jl_value_t *val, size_t size, jl_datatype_t 
     jl_task_t *ct = jl_current_task;
     // draw the sample before joining the recorder count: the RNG is thread-local, so
     // the common case of an allocation that isn't sampled costs no shared-memory
-    // traffic beyond the relaxed threshold load. A concurrent restart can at worst
+    // traffic beyond the relaxed threshold loads. A concurrent restart can at worst
     // have this draw against the previous session's rate, which only perturbs the
     // sampling of the allocations in flight across the restart.
-    if (cong(UINT64_MAX, &ct->ptls->rngseed) >
-            jl_atomic_load_relaxed(&g_alloc_profile.sample_threshold))
+    uint64_t threshold = jl_atomic_load_relaxed(&g_alloc_profile.sample_threshold);
+    if (jl_atomic_load_relaxed(&g_alloc_profile.sample_by_size) &&
+            __builtin_mul_overflow(threshold, (uint64_t)size, &threshold))
+        threshold = UINT64_MAX;
+    if (cong(UINT64_MAX, &ct->ptls->rngseed) >= threshold)
         return;
 
     size_t thread_id = jl_atomic_load_relaxed(&ct->tid);
@@ -365,6 +386,7 @@ void _maybe_record_alloc_to_profile(jl_value_t *val, size_t size, jl_datatype_t 
         alloc.size = size;
         alloc.task = (void *)jl_current_task;
         alloc.timestamp = cycleclock();
+        alloc.count = (double)UINT64_MAX / (double)threshold;
         alloc_array_push(&p->allocs, alloc);
         record_type_root(p, type);
     }

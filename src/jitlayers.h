@@ -442,6 +442,13 @@ public:
     const jl_cgparams_t *params = &jl_default_cgparams;
     bool external_linkage = false;
     bool imaging_mode = true;
+    // foreign calls linked natively, by ID (owner, k); others are looked up at runtime
+    // (see Compiler.LinkPolicy)
+    struct foreign_link_policy_t {
+        enum mode_t : uint8_t { Dynamic, Static } mode;
+        const char *symbol;
+    };
+    DenseMap<std::pair<jl_value_t *, size_t>, foreign_link_policy_t> foreign_link_policy;
     bool safepoint_on_entry = true;
     bool use_swiftcc = true;
 
@@ -513,6 +520,7 @@ jl_returninfo_t get_specsig_function(jl_codegen_output_t &ctx, Module *M, Value 
                                      unsigned nreq = 0) JL_CANSAFEPOINT;
 
 void add_named_global(StringRef name, void *addr) JL_NOTSAFEPOINT;
+void add_shared_named_global(StringRef name, void *addr) JL_NOTSAFEPOINT;
 
 Constant *literal_pointer_val_slot(jl_codegen_output_t &out, jl_value_t *p) JL_CANSAFEPOINT;
 
@@ -771,6 +779,7 @@ public:
 
     orc::SymbolStringPtr mangle(StringRef Name) JL_NOTSAFEPOINT;
     void addGlobalMapping(StringRef Name, uint64_t Addr) JL_NOTSAFEPOINT;
+    void addSharedGlobalMapping(StringRef Name, uint64_t Addr) JL_NOTSAFEPOINT;
     void addOutput(jl_emitted_output_t O) JL_NOTSAFEPOINT;
 
     // Methods mainly for the C API
@@ -988,4 +997,4 @@ void jl_jit_add_bytes(size_t bytes) JL_NOTSAFEPOINT;
 
 void jl_register_jit_object(const object::ObjectFile &Object,
                             std::function<uint64_t(const StringRef &)> getLoadAddress,
-                            const jl_linker_info_t &Info) JL_CANSAFEPOINT_ENTER_LEAVE;
+                            const jl_linker_info_t &Info) JL_NOTSAFEPOINT;

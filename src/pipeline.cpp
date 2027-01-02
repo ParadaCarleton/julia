@@ -402,6 +402,12 @@ static void buildEarlyOptimizerPipeline(ModulePassManager &MPM, PassBuilder *PB,
             FPM.addPass(EarlyCSEPass(true));
             FPM.addPass(InstCombinePass());
             FPM.addPass(AggressiveInstCombinePass());
+            // JumpThreading folds a branch on a phi by simplifying the condition
+            // for each incoming value, without the facts that hold on the incoming
+            // edge. Let CVP add those facts first (e.g. `nsw` on `n + 1` where
+            // `n < 1`): this lets the empty case of a reversed range (`n:-1:1`,
+            // whose last element is then `n + 1`) skip the loop directly.
+            FPM.addPass(CorrelatedValuePropagationPass());
             FPM.addPass(JumpThreadingPass());
             FPM.addPass(CorrelatedValuePropagationPass());
             FPM.addPass(ReassociatePass());
@@ -490,8 +496,17 @@ static void buildLoopOptimizerPipeline(FunctionPassManager &FPM, PassBuilder *PB
             }
             invokeLoopOptimizerEndCallbacks(LPM, PB, O);
             LPM.addPass(AfterLoopSimplificationMarkerPass());
-            FPM.addPass(SimplifyCFGPass(basicSimplifyCFGOptions()));
-            FPM.addPass(InstCombinePass());
+            if (getSpeedupLevel(O) >= 1) {
+                FPM.addPass(SimplifyCFGPass(basicSimplifyCFGOptions()));
+                FPM.addPass(InstCombinePass());
+            } else {
+                // InstCombine's known bits from dominating conditions are quadratic in the number
+                // of branches on the same value, e.g. bounds checks around the same indices
+                // (https://github.com/llvm/llvm-project/issues/247597).
+                // InstSimplify still folds constant conditions for SimplifyCFG to remove dead code.
+                FPM.addPass(InstSimplifyPass());
+                FPM.addPass(SimplifyCFGPass(basicSimplifyCFGOptions()));
+            }
             // Must come before IndVarSimplify, whose LFTR can turn the latch into an
             // equality test IRCE does not handle.
             if (getSpeedupLevel(O) >= 2)

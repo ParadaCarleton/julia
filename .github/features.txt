@@ -1,0 +1,24 @@
+# Branches merged into main-1.14, in order: `branch [base]`. The base column is informational;
+# .github/assemble-jj.sh reads only the branch names; stacking lives in history.
+1.14/fix/coverage-symlink
+1.14/feature/abbreviated-traces
+1.14/feature/compile-bytes
+1.14/fix/callsig-bailout
+1.14/fix/unbound-sparam-recache
+1.14/fix/structured-broadcasts
+1.14/fix/gc-old-pages
+1.14/fix/sweep-batches
+1.14/fix/lock-in-generator
+1.14/fix/llvmcall-names
+1.14/fix/crash-report-threads
+1.14/feature/compiling-tasks
+1.14/fix/profiler-stop-waits
+1.14/backport/jit-memory
+1.14/fix/module-per-function
+1.14/fix/inference-in-generators
+1.14/fix/unfinished-caller
+1.14/fix/leafcache-ends
+1.14/fix/walltime-profile
+1.14/fix/two-stack-recorders
+1.14/fix/scan-only-marked
+1.14/fix/unwind-tables
