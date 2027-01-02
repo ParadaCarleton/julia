@@ -191,7 +191,10 @@ end
 
 Clear any existing backtraces from the internal buffer.
 """
-clear() = ccall(:jl_profile_clear_data, Cvoid, ())
+function clear()
+    ccall(:jl_profile_clear_data, Cint, ()) == 0 && error("the profiler still writes a sample; its data was not cleared")
+    return nothing
+end
 
 const LineInfoDict = Dict{UInt64, Vector{StackFrame}}
 const LineInfoFlatDict = Dict{UInt64, StackFrame}
@@ -728,7 +731,14 @@ function start_timer(all_tasks::Bool=false)
 end
 
 
-stop_timer() = ccall(:jl_profile_stop_timer, Cvoid, ())
+function stop_timer()
+    ccall(:jl_profile_stop_timer, Cvoid, ())
+    # `init`, `clear` and `fetch` use the buffer that a sample in progress still writes
+    if ccall(:jl_profile_wait_sampler, Cint, ()) == 0
+        @warn "The profiler still writes its last sample. Wait until `Profile.is_running()` is false before you use the data."
+    end
+    return nothing
+end
 
 is_running() = ccall(:jl_profile_is_running, Cint, ())!=0
 

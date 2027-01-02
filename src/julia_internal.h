@@ -274,6 +274,7 @@ JL_DLLEXPORT int jl_lock_profile_wr(void) JL_NOTSAFEPOINT JL_NOTSAFEPOINT_ENTER_
 JL_DLLEXPORT void jl_unlock_profile_wr(void) JL_NOTSAFEPOINT JL_NOTSAFEPOINT_LEAVE;
 
 arraylist_t *jl_get_all_tasks_arraylist(void) JL_NOTSAFEPOINT;
+#define JL_TASK_TID_SAMPLING ((int16_t)-2) // tid of an unassigned task while its backtrace is recorded
 typedef struct {
     size_t bt_size;
     int tid;
@@ -285,8 +286,8 @@ JL_DLLEXPORT jl_record_backtrace_result_t jl_record_backtrace(jl_task_t *t, stru
 extern volatile struct _jl_bt_element_t *profile_bt_data_prof;
 extern volatile size_t profile_bt_size_max;
 extern volatile size_t profile_bt_size_cur;
-extern volatile int profile_running;
-extern volatile int profile_all_tasks;
+extern _Atomic(int) profile_running;
+extern _Atomic(int) profile_all_tasks;
 // Ensures that we can safely read the `live_tasks`field of every TLS when profiling.
 // We want to avoid the case that a GC gets interleaved with `jl_profile_task` and shrinks
 // the `live_tasks` array while we are reading it or frees tasks that are being profiled.
@@ -384,6 +385,41 @@ JL_DLLEXPORT void jl_typeinf_timing_end(uint64_t start, int is_recompile) JL_NOT
 extern JL_DLLEXPORT _Atomic(uint8_t) jl_measure_compile_time_enabled;
 extern JL_DLLEXPORT _Atomic(uint64_t) jl_cumulative_compile_time;
 extern JL_DLLEXPORT _Atomic(uint64_t) jl_cumulative_recompile_time;
+extern JL_DLLEXPORT _Atomic(uint64_t) jl_cumulative_compile_allocd;
+
+// Bytes this thread has allocated, offset by a constant; only differences are meaningful.
+STATIC_INLINE int64_t jl_thread_allocd_monotonic(jl_ptls_t ptls) JL_NOTSAFEPOINT
+{
+    return jl_atomic_load_relaxed(&ptls->gc_tls_common.gc_num.allocd) +
+           jl_atomic_load_relaxed(&ptls->gc_tls_common.gc_num.allocd_flushed);
+}
+
+// Reset the thread's `allocd` without changing `jl_thread_allocd_monotonic`.
+STATIC_INLINE void jl_thread_reset_allocd(jl_ptls_t ptls, int64_t allocd) JL_NOTSAFEPOINT
+{
+    int64_t old = jl_atomic_load_relaxed(&ptls->gc_tls_common.gc_num.allocd);
+    jl_atomic_store_relaxed(&ptls->gc_tls_common.gc_num.allocd_flushed,
+        jl_atomic_load_relaxed(&ptls->gc_tls_common.gc_num.allocd_flushed) + old - allocd);
+    jl_atomic_store_relaxed(&ptls->gc_tls_common.gc_num.allocd, allocd);
+}
+
+// Start a segment of the task's compile window on its current thread.
+// Inference timing and task switches open and close segments, so other tasks' bytes stay out.
+STATIC_INLINE void jl_compile_allocd_open(jl_task_t *ct) JL_NOTSAFEPOINT
+{
+    ct->compile_allocd_measured = jl_atomic_load_relaxed(&jl_measure_compile_time_enabled) != 0;
+    ct->compile_allocd_start = jl_thread_allocd_monotonic(ct->ptls);
+    jl_atomic_store_relaxed(&ct->compiling, 1);
+}
+
+// Charge the segment's bytes only if measurement spans it, so bytes before `@timed` stay out.
+STATIC_INLINE void jl_compile_allocd_close(jl_task_t *ct) JL_NOTSAFEPOINT
+{
+    if (ct->compile_allocd_measured && jl_atomic_load_relaxed(&jl_measure_compile_time_enabled))
+        jl_atomic_fetch_add_relaxed(&jl_cumulative_compile_allocd,
+            (uint64_t)(jl_thread_allocd_monotonic(ct->ptls) - ct->compile_allocd_start));
+    jl_atomic_store_relaxed(&ct->compiling, 0);
+}
 
 // Global *atomic* integer controlling *process-wide* task timing.
 extern JL_DLLEXPORT _Atomic(uint8_t) jl_task_metrics_enabled;
@@ -1701,6 +1737,7 @@ JL_DLLEXPORT int jl_mi_try_insert(jl_method_instance_t *mi,
 JL_DLLEXPORT jl_code_instance_t *jl_cached_uninferred(jl_code_instance_t *codeinst JL_PROPAGATES_ROOT, size_t world);
 JL_DLLEXPORT jl_code_instance_t *jl_cache_uninferred(jl_method_instance_t *mi JL_PROPAGATES_ROOT, jl_code_instance_t *checked, size_t world, jl_code_instance_t *newci JL_MAYBE_UNROOTED) JL_CANSAFEPOINT;
 JL_DLLEXPORT jl_code_instance_t *jl_new_codeinst_for_uninferred(jl_method_instance_t *mi, jl_code_info_t *src) JL_CANSAFEPOINT;
+JL_DLLEXPORT void jl_promote_ci_to_current(jl_code_instance_t *ci, size_t validated_world) JL_CANSAFEPOINT;
 JL_DLLEXPORT extern jl_value_t *(*const jl_rettype_inferred_addr)(jl_method_instance_t *mi JL_PROPAGATES_ROOT, size_t min_world, size_t max_world) JL_NOTSAFEPOINT;
 
 JL_DLLEXPORT void jl_force_trace_compile_timing_enable(void) JL_NOTSAFEPOINT;
@@ -2514,6 +2551,7 @@ jl_value_t *simple_intersect(jl_value_t *a, jl_value_t *b, int overesi) JL_CANSA
 int simple_subtype(jl_value_t *a, jl_value_t *b, int hasfree, int isUnion) JL_CANSAFEPOINT;
 void jl_rng_split(uint64_t dst[JL_RNG_SIZE], uint64_t src[JL_RNG_SIZE]) JL_NOTSAFEPOINT;
 JL_DLLEXPORT int jl_path_is_tracked_by(const char *path, const char *tracked) JL_NOTSAFEPOINT;
+extern JL_DLLEXPORT const char *jl_tracked_path_unresolved;
 JL_DLLEXPORT int jl_path_is_tracked(const char *path) JL_NOTSAFEPOINT;
 JL_DLLEXPORT int jl_coverage_enabled_for(jl_module_t *m, const char *filename) JL_NOTSAFEPOINT;
 JL_DLLEXPORT void jl_coverage_visit_line(const char *filename, size_t len, int line) JL_CANSAFEPOINT;

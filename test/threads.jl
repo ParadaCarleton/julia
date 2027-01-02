@@ -647,6 +647,230 @@ end
     @test success(pipeline(cmd; stdout, stderr))
 end
 
+@testset "JIT code is not held back by another thread's link" begin
+    # One thread compiles `big`. A second links a caller of it and waits with its memory
+    # allocated. `small`, compiled on a third thread, should be usable at once.
+    program = raw"""
+        "Define `big` as a long chain of operations: quick to infer, slow for LLVM."
+        function define_big(n)
+            body = Expr(:block)
+            for i in 1:n
+                push!(body.args, :(x = x * $(i % 7 + 3) + y))
+                push!(body.args, :(y = xor(y, x >> $(i % 13 + 1))))
+            end
+            push!(body.args, :(return x + y))
+            @eval big(x::Int, y::Int) = $body
+        end
+        define_big(parse(Int, ARGS[1]))
+        caller(x::Int, y::Int) = big(x, y) + 1
+        small(x::Int) = 3x + 1
+        "Wait by the clock without yielding, so that the tasks run on the other threads."
+        function pause(seconds)
+            t_end = time() + seconds
+            while time() < t_end
+                GC.safepoint()
+                Libc.systemsleep(0.001)
+            end
+        end
+        function main()
+            t0 = time()
+            mi = Base.method_instance((typeof(big), Int, Int))
+            big_done = Threads.Atomic{Float64}(0.0)
+            tb = Threads.@spawn begin
+                Base.invokelatest(big, 1, 2)
+                big_done[] = time()
+                Threads.threadid()
+            end
+            # once `big` has been handed to the JIT, `caller` is compiled on its own
+            while !(isdefined(mi, :cache) && mi.cache.invoke != C_NULL)
+                pause(0.001)
+            end
+            emitted = time()
+            tc = Threads.@spawn (Base.invokelatest(caller, 1, 2); Threads.threadid())
+            pause(0.3)
+            small_start = time()
+            small_time = @elapsed Base.invokelatest(small, 1)
+            Threads.threadid() in (fetch(tb), fetch(tc)) && error("compiled on the main thread")
+            println(small_time, " ", big_done[] - small_start, " ",
+                    emitted - t0, " ", small_start - t0, " ", big_done[] - t0)
+        end
+        main()
+    """
+    # Grow `big` until this machine still compiles it well after `small` starts.
+    small_time, big_remaining, output = Inf, 0.0, ""
+    for n in (4000, 8000, 16000)
+        # without the objcache, which would skip LLVM after the first run
+        cmd = `$(Base.julia_cmd()) --depwarn=error --rr-detach --startup-file=no --threads=3 -e $program $n`
+        cmd = addenv(cmd, "JULIA_OBJCACHE" => "0")
+        buf = IOBuffer()
+        proc = run(pipeline(cmd; stdout=buf, stderr); wait=false)
+        t = Timer(300) do _
+            kill(proc, Base.SIGKILL)
+        end
+        ok = success(proc)
+        close(t)
+        @test ok
+        output = "n=$n: " * String(take!(buf))
+        ok || break
+        small_time, big_remaining = parse.(Float64, split(output)[2:3])
+        big_remaining > 1 && break
+    end
+    big_remaining > 1 && small_time < big_remaining / 4 || print(stderr, output)
+    @test big_remaining > 1
+    @test small_time < big_remaining / 4
+end
+
+@testset "a small function is not held back by a large one that calls it" begin
+    # One thread compiles a large function. The small function that it calls is compiled
+    # along with it, and should be usable by this thread before the large one is done.
+    program = raw"""
+        # a long chain of dependent operations: quick to infer, slow for LLVM
+        function define_big(n)
+            body = Expr(:block)
+            for i in 1:n
+                push!(body.args, :(x = x * $(i % 7 + 3) + y))
+                push!(body.args, :(y = xor(y, x >> $(i % 13 + 1))))
+            end
+            push!(body.args, :(return x + small(y)))
+            @eval big(x::Int, y::Int) = $body
+        end
+        @noinline small(x::Int) = 3x + 1
+        define_big(parse(Int, ARGS[1]))
+        function main()
+            mi = Base.method_instance((typeof(big), Int, Int))
+            big_done = Threads.Atomic{Float64}(0.0)
+            tb = Threads.@spawn begin
+                Base.invokelatest(big, 1, 2)
+                big_done[] = time()
+                Threads.threadid()
+            end
+            # wait without yielding, so that the task runs on the other thread, until `big`
+            # and `small` have been handed to the JIT
+            while !(isdefined(mi, :cache) && mi.cache.invoke != C_NULL)
+                GC.safepoint()
+                Libc.systemsleep(0.001)
+            end
+            small_start = time()
+            small_time = @elapsed Base.invokelatest(small, 1)
+            Threads.threadid() == fetch(tb) && error("compiled on the main thread")
+            println(small_time, " ", big_done[] - small_start)
+        end
+        main()
+    """
+    # how long `big` takes depends on the machine, so grow it until it is slow enough to
+    # tell whether `small` waited for it; a pause of a busy machine weighs less then, too
+    small_time, big_remaining = Inf, 0.0
+    for n in (4000, 8000, 16000)
+        cmd = `$(Base.julia_cmd()) --depwarn=error --rr-detach --startup-file=no --threads=2 -e $program $n`
+        # without the objcache, which would skip LLVM after the first run
+        cmd = addenv(cmd, "JULIA_OBJCACHE" => "0")
+        buf = IOBuffer()
+        proc = run(pipeline(cmd; stdout=buf, stderr); wait=false)
+        t = Timer(300) do _
+            kill(proc, Base.SIGKILL)
+        end
+        succeeded = success(proc)
+        close(t)
+        @test succeeded
+        succeeded || break
+        small_time, big_remaining = parse.(Float64, split(String(take!(buf))))
+        big_remaining > 1 && small_time < big_remaining / 4 && break
+    end
+    @test big_remaining > 1
+    @test small_time < big_remaining / 4
+end
+
+@testset "a small function does not wait for the functions that another thread compiles" begin
+    # One thread compiles a function with 40 callees, each a module of its own. A thread that
+    # needs a small function meanwhile should compile that one and go on, without first
+    # helping with the callees until none is left.
+    program = raw"""
+        # a long chain of dependent operations: quick to infer, slow for LLVM
+        function define_callee(name, n)
+            body = Expr(:block)
+            for i in 1:n
+                push!(body.args, :(x = x * $(i % 7 + 3) + y))
+                push!(body.args, :(y = xor(y, x >> $(i % 13 + 1))))
+            end
+            push!(body.args, :(return x + y))
+            @eval @noinline $name(x::Int, y::Int) = $body
+        end
+        callees = [Symbol(:callee, k) for k in 1:40]
+        foreach(name -> define_callee(name, parse(Int, ARGS[1])), callees)
+        @eval root(x::Int, y::Int) = +($([:($name(x, y)) for name in callees]...))
+        for k in 1:10
+            @eval $(Symbol(:small, k))(x::Int) = $(2k + 1) * x + $k
+        end
+        # wait without yielding, so that the task runs on the other thread; by the clock,
+        # since a short sleep can take much longer than asked for
+        function pause(seconds)
+            t_end = time() + seconds
+            while time() < t_end
+                GC.safepoint()
+                Libc.systemsleep(0.001)
+            end
+        end
+        function main()
+            mi = Base.method_instance((typeof(root), Int, Int))
+            root_done = Threads.Atomic{Float64}(0.0)
+            tb = Threads.@spawn begin
+                Base.invokelatest(root, 1, 2)
+                root_done[] = time()
+                Threads.threadid()
+            end
+            # until `root` and its callees have been handed to the JIT
+            while !(isdefined(mi, :cache) && mi.cache.invoke != C_NULL)
+                pause(0.001)
+            end
+            small_start = time()
+            # the callees are queued once `root` is linked, so spread the small functions
+            small_time = maximum(1:10) do k
+                pause(0.03)
+                @elapsed Base.invokelatest(getglobal(@__MODULE__, Symbol(:small, k)), 1)
+            end
+            Threads.threadid() == fetch(tb) && error("compiled on the main thread")
+            println(small_time, " ", root_done[] - small_start)
+        end
+        main()
+    """
+    # how long the callees take depends on the machine, so grow them until they are slow
+    # enough to tell whether a small function waited for them; a pause of a busy machine
+    # weighs less then, too
+    small_time, root_remaining = Inf, 0.0
+    for n in (200, 400, 800, 1600)
+        cmd = `$(Base.julia_cmd()) --depwarn=error --rr-detach --startup-file=no --threads=2 -e $program $n`
+        # without the objcache, which would skip LLVM after the first run
+        cmd = addenv(cmd, "JULIA_OBJCACHE" => "0")
+        buf = IOBuffer()
+        proc = run(pipeline(cmd; stdout=buf, stderr); wait=false)
+        t = Timer(300) do _
+            kill(proc, Base.SIGKILL)
+        end
+        succeeded = success(proc)
+        close(t)
+        @test succeeded
+        succeeded || break
+        small_time, root_remaining = parse.(Float64, split(String(take!(buf))))
+        root_remaining > 1 && small_time < root_remaining / 4 && break
+    end
+    @test root_remaining > 1
+    @test small_time < root_remaining / 4
+end
+
+@testset "a function that cannot be compiled does not take others along" begin
+    program = raw"""
+        @noinline before(x::Int) = x + 1
+        # code generation throws an error for integer pointers under --depwarn=error
+        @noinline broken(x::Int) = Base.llvmcall("ret i64 %0", Int, Tuple{Ptr{Int}}, Ptr{Int}(x))
+        @noinline after(x::Int) = x + 2
+        root(x::Int) = before(x) + (x < 0 ? broken(x) : 0) + after(x)
+        is_compiled(f) = Base.method_instance(f, (Int,)).cache.invoke != C_NULL
+        print(root(1), " ", map(is_compiled, (before, broken, after, root)))
+    """
+    cmd = `$(Base.julia_cmd()) --depwarn=error --startup-file=no -e $program`
+    @test read(pipeline(cmd; stderr=devnull), String) == "5 (true, false, true, true)"
+end
+
 @testset "--timeout-for-safepoint-straggler command-line flag" begin
     program = "
         function main()
@@ -735,10 +959,11 @@ let e = Base.Event(true),
     newthreads = zeros(Int16, length(tids))
     onces = Vector{Vector{Nothing}}(undef, length(tids))
     allonces = Vector{Vector{Vector{Nothing}}}(undef, length(tids))
-    # allocate closure memory to last until all threads are started
+    # Scan the TLS table while other foreign threads are still joining it.
     cls = [function cl()
             GC.gc(false) # stress test the GC-safepoint mechanics of jl_adopt_thread
             try
+                @test 0 <= Base.compiling_task_count() <= Threads.maxthreadid()
                 newthreads[i] = threadid()
                 local y = once()
                 onces[i] = y
